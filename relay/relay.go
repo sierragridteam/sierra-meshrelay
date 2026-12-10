@@ -73,6 +73,10 @@ type Config struct {
 	// SecretKey (32 bytes) seals secrets the relay must be able to read back:
 	// shared repeaters' passwords. Without it, repeaters can't be shared.
 	SecretKey []byte
+	// Listen is what bridges are asked to pass along while no client holds a
+	// lease (ListenHeard, ListenPushes; see listen.go). Empty asks for
+	// nothing: frames from an unleased node are dropped, as before.
+	Listen []string
 }
 
 func (c Config) withDefaults() Config {
@@ -147,6 +151,7 @@ type Relay struct {
 	pairs   *pairingState
 
 	logMu      sync.Mutex
+	listener   Listener                // guarded by mu
 	logPending map[string]*pendingLogs // bridge log lines waiting to be written
 	debug      map[string]bool
 	m          metrics
@@ -282,6 +287,8 @@ type metrics struct {
 	framesFromNode atomic.Int64
 	framesDropped  atomic.Int64
 	framesRefused  atomic.Int64 // nodepolicy: either direction
+	pushes         atomic.Int64 // binary responses handed to the listener
+	heardPackets   atomic.Int64 // heard records handed to the listener
 	authFailures   atomic.Int64
 	bridgeSessions atomic.Int64 // total accepted
 	leases         atomic.Int64 // total granted
@@ -737,17 +744,33 @@ func (r *Relay) toNode(l *Lease, frame []byte) bool {
 
 // fromNode forwards a frame from a bridge to the lease holder, if any.
 func (r *Relay) fromNode(b *bridgeSession, frame []byte) {
+	push, l := r.deliver(b, frame)
+	if push != nil && l != nil {
+		l.Push(*push)
+	}
+}
+
+// deliver hands a node frame to the lease holder, and reports it as a push
+// for the listener if it is one the relay listens for.
+func (r *Relay) deliver(b *bridgeSession, frame []byte) (*Push, Listener) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	g := r.gws[b.gateway]
-	if g == nil || g.bridge != b || g.lease == nil {
+	if g == nil || g.bridge != b {
 		r.m.framesDropped.Add(1)
-		return
+		return nil, nil
 	}
+	push := r.pushLocked(g, b, frame)
 	l := g.lease
+	if l == nil {
+		if push == nil {
+			r.m.framesDropped.Add(1)
+		}
+		return push, r.listener
+	}
 	if reason, ok := nodepolicy.FromNode(frame); !ok {
 		r.refused(b.gateway, l.ID, l.Client, "from_node", reason)
-		return
+		return nil, nil
 	}
 	l.touch(r.now())
 	l.framesFrom.Add(1)
@@ -755,6 +778,7 @@ func (r *Relay) fromNode(b *bridgeSession, frame []byte) {
 	r.m.framesFromNode.Add(1)
 	r.debugFrame(b.gateway, "from_node", frame)
 	l.holder.Deliver(frame)
+	return push, r.listener
 }
 
 // refused counts and logs a frame nodepolicy stopped. Never the payload,
@@ -793,6 +817,8 @@ type MetricsSnapshot struct {
 	FramesFromNode int64 `json:"frames_from_node_total"`
 	FramesDropped  int64 `json:"frames_dropped_total"`
 	FramesRefused  int64 `json:"frames_refused_total"`
+	Pushes         int64 `json:"pushes_total"`
+	HeardPackets   int64 `json:"heard_packets_total"`
 	AuthFailures   int64 `json:"auth_failures_total"`
 	AuthLockedIPs  int   `json:"auth_locked_ips"`
 }
@@ -803,6 +829,7 @@ func (r *Relay) Metrics() MetricsSnapshot {
 		BridgeSessions: r.m.bridgeSessions.Load(), LeasesTotal: r.m.leases.Load(),
 		ClientConns: r.m.clientConns.Load(), FramesToNode: r.m.framesToNode.Load(),
 		FramesFromNode: r.m.framesFromNode.Load(), FramesDropped: r.m.framesDropped.Load(),
+		Pushes: r.m.pushes.Load(), HeardPackets: r.m.heardPackets.Load(),
 		FramesRefused: r.m.framesRefused.Load(), AuthFailures: r.m.authFailures.Load(), AuthLockedIPs: r.lockout.locked(r.now()),
 	}
 	r.mu.Lock()

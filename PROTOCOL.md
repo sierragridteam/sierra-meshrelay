@@ -28,6 +28,7 @@ Why this split:
 | Shared repeaters (`gateway/repeaters`) | Done | Done (`meshbridge repeater`) | n/a |
 | Bridge logs (`log`) | Done | Done (`host.send_logs`) | n/a |
 | Updates (`update_available`) | Done (`PUT /bridge-update`) | Done (signed releases; `host.auto_update`) | n/a |
+| Listening with no client attached (`listen`, `heard`) | Done (`Config.Listen`, `Listener`) | Done (`host.share_heard`) | n/a |
 | Leave, diagnostics bundle | Not yet built | Not started | n/a |
 | Client tickets (browser auth) | Not yet built | n/a | Not started |
 | Client relay transport | n/a | `connect` shim done | Not started |
@@ -131,7 +132,8 @@ A refused command never reaches the node. The lease holder gets `RESP_CODE_DISAB
   "gateway": "avery-ridge",
   "agent": { "name": "meshbridge", "version": "0.3.1", "os": "linux", "arch": "arm64" },
   "link": { "kind": "serial", "detail": "/dev/ttyACM0" },
-  "node": { "state": "connected", "pubkey": "a1b2…64 hex", "name": "SIERRA-GW-avery-ridge", "fw": "1.18.0", "model": "Heltec V4" }
+  "node": { "state": "connected", "pubkey": "a1b2…64 hex", "name": "SIERRA-GW-avery-ridge", "fw": "1.18.0", "model": "Heltec V4" },
+  "listen": ["heard", "pushes"]
 }
 ```
 
@@ -142,15 +144,16 @@ A refused command never reaches the node. The lease holder gets `RESP_CODE_DISAB
   - `mismatch`: the node's pubkey doesn't match the bridge's configured `expected_pubkey`.
   - `paused`: the host paused sharing, and the bridge has released the node. Include `"until": "<RFC 3339 time>"`.
 - When `node.state` isn't `connected`, `pubkey`, `name`, `fw`, and `model` may be omitted.
+- `listen` (optional) is what the bridge can pass along while no client is attached. See Listening below.
 - The relay closes the socket with 4003 if `hello` doesn't arrive within 10 seconds.
 
 ### `welcome` (relay → bridge)
 
 ```json
-{ "type": "welcome", "session": "s_7f3c…", "ping_interval_s": 25, "server_time": "2026-11-03T22:51:00Z" }
+{ "type": "welcome", "session": "s_7f3c…", "ping_interval_s": 25, "server_time": "2026-11-03T22:51:00Z", "listen": ["pushes"] }
 ```
 
-The bridge must not send binary messages before `welcome`.
+The bridge must not send binary messages before `welcome`. `listen` (optional) is what the relay wants of `hello.listen`.
 
 ### `node_status` (bridge → relay, on any change)
 
@@ -188,7 +191,40 @@ Counters run from bridge start. `frames_from_node` counts every frame read from 
 { "type": "detach", "lease": "l_91ad…" }
 ```
 
-Informational: tells the bridge a client started or stopped using the node. The bridge logs these. If no client is attached, the bridge drops frames that arrive from the node, except for its own identity check.
+Informational: tells the bridge a client started or stopped using the node. The bridge logs these. If no client is attached, the bridge drops frames that arrive from the node, except for its own identity check and for what it was asked to listen for (below).
+
+### Listening: `hello.listen`, `welcome.listen`, `heard`
+
+A node's radio hears the mesh all the time, and some answers arrive when nobody asked just then (a repeater's telemetry push). A bridge can pass two things along while no client is attached:
+
+- `hello.listen` is what the bridge offers. `welcome.listen` is what the relay wants of that. The bridge does only what both name. Either side may omit the field: then nothing is passed along, as before this existed. Unknown names are ignored.
+- **`pushes`**: while no client is attached, the bridge forwards binary messages whose companion code is `PUSH_CODE_BINARY_RESPONSE` (`0x8C`), and nothing else. With a client attached every frame goes to it as always; the relay copies the `0x8C` ones to its listener.
+- **`heard`**: the bridge reduces each `PUSH_CODE_LOG_RX_DATA` (`0x88`) frame to a record, on the host's machine, and sends records in `heard` messages, whether or not a client is attached. The frame itself is never forwarded for this. A host turns it off with `host.share_heard = false`; the bridge then doesn't offer it.
+
+```json
+{ "type": "heard", "from": 1765400000000, "to": 1765400005000, "now": 1765400005010, "lost": 2,
+  "packets": [ { "t": 1765400001200, "hash": "6caca94c6595976e", "route": 1, "kind": 5, "hops": 2,
+                 "hash_size": 1, "path": "aabb", "snr": -4.5, "rssi": -97, "channel": "a1" } ] }
+```
+
+| Field | Meaning |
+|---|---|
+| `from`, `to` | The stretch of listening this message covers, Unix ms by the bridge's clock. Messages of one stretch follow each other without a gap (`from` equals the last `to`). A stretch is one unbroken node link: it ends when the link drops or the host pauses. |
+| `now` | When the bridge sent the message. The relay uses it to correct a wrong bridge clock. |
+| `lost` | Packets received in the stretch that the bridge had no room to keep. Omitted when none. |
+| `t` | When the bridge read the packet from the node. |
+| `hash` | The firmware's packet hash, 16 hex characters: the first 8 bytes of SHA-256 over the payload type and payload (for a trace, the path length too). The same for every copy of a packet. |
+| `route`, `kind` | The packet header's route type (0 to 3) and payload type. |
+| `hops`, `hash_size`, `path` | The path as received: hop count, bytes per hop, and the hops in hex. `scoped` is true when the packet carried transport codes. |
+| `snr`, `rssi` | dB and dBm at this radio. |
+| `channel` | For a channel packet (kinds 5 and 6), its 1-byte channel hash. |
+
+Rules:
+- **A record holds nothing of the payload.** No text, no ciphertext, and for a direct message neither the source nor the destination hash. Verified against MeshCore v1.19.0 `Packet.cpp` (`writeTo`, `calculatePacketHash`) and `docs/packet_format.md`.
+- A message carries at most 24 records. The bridge sends what it has every 5 s, and a message with no records once a minute, so that a quiet radio isn't mistaken for a bridge that wasn't listening. **Time no message covers is time the bridge wasn't listening**, and must be read as unknown, never as "heard nothing".
+- While the relay is unreachable the bridge keeps up to 4,096 records and 64 stretches in memory and sends them when it returns. A bridge restart loses them.
+- The bridge keeps nothing until a relay has asked, and forgets what it kept when a relay stops asking.
+- The relay accepts `heard` only on a session it asked, attributes it to the gateway's pinned node only while that node is the one connected, and drops a message whose times don't hold together.
 
 ### `relink` (relay → bridge)
 
@@ -508,4 +544,4 @@ MESHCORE_RELAY_TOKEN=smc_…
 
 ## Design constraint
 
-Keep the protocol small enough for a future embedded bridge (ESP32-class): JSON control messages are tiny and infrequent, binary frames are passed through unchanged apart from the stateless node command policy, and nothing requires the bridge to keep companion-protocol state beyond the identity check.
+Keep the protocol small enough for a future embedded bridge (ESP32-class): JSON control messages are tiny and infrequent, binary frames are passed through unchanged apart from the stateless node command policy, and nothing requires the bridge to keep companion-protocol state beyond the identity check. Listening is optional for that reason: a bridge that can't buffer `heard` records doesn't offer it.

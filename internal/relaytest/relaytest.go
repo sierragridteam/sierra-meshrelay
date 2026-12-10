@@ -26,6 +26,8 @@ var Timeout = 5 * time.Second
 type Server struct {
 	Token         string
 	PingIntervalS int
+	// Listen is sent as welcome.listen: what this relay asks bridges for.
+	Listen []string
 	// ReadDelay throttles reading binary frames, like the relay's rate limit.
 	ReadDelay time.Duration
 	// RejectStatus, when set, refuses every upgrade with this HTTP status.
@@ -111,7 +113,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		control: make(chan json.RawMessage, 256), frames: make(chan []byte, 4096), closed: make(chan error, 1),
 	}
 	_ = sess.Send(meshproto.Welcome{Type: meshproto.TypeWelcome, Session: fmt.Sprintf("s_%d", s.dials.Load()),
-		PingIntervalS: s.PingIntervalS, ServerTime: time.Now().UTC().Format(time.RFC3339)})
+		PingIntervalS: s.PingIntervalS, ServerTime: time.Now().UTC().Format(time.RFC3339), Listen: s.Listen})
 	s.sessions <- sess
 	for {
 		typ, data, err := conn.Read(ctx)

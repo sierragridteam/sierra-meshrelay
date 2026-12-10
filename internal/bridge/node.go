@@ -158,10 +158,12 @@ func (b *Bridge) serveLink(ctx context.Context, link nodelink.Link) linkResult {
 	}
 	b.log.Info("node connected", kv...)
 	b.setNode(node, link)
+	b.heard.start(time.Now())
 
 	for f := range frames {
 		b.fromNode(f)
 	}
+	b.heard.stop(time.Now())
 	err = <-readErr
 	if ctx.Err() != nil {
 		return linkServed // shutting down
@@ -250,16 +252,33 @@ func (b *Bridge) waitOrRelink(ctx context.Context, d time.Duration) {
 // fromNode forwards a frame read from the node to the relay, if a client is
 // attached. When one is, it blocks until the relay takes the frame: a slow
 // relay slows node reads rather than dropping frames.
+//
+// With no client attached the frame is dropped, but for what the bridge
+// listens for (heard.go): a received packet becomes a heard record, attached
+// or not, and a binary response is forwarded, both only if the relay asked.
 func (b *Bridge) fromNode(f []byte) {
 	if reason, ok := nodepolicy.FromNode(f); !ok {
 		b.refuse("from_node", reason)
 		return
 	}
 	b.framesFromNode.Add(1)
+	if len(f) > 0 && f[0] == meshproto.PushLogRxData {
+		if p, ok := meshproto.ParseHeard(f); ok {
+			p.At = time.Now().UnixMilli()
+			b.heard.add(p)
+		}
+	}
 	s := b.currentSession()
-	if s == nil || !s.isAttached() {
+	if s == nil {
 		b.droppedFromNode.Add(1)
 		return
+	}
+	if !s.isAttached() {
+		if !s.pushes || len(f) == 0 || f[0] != meshproto.PushBinaryResponse {
+			b.droppedFromNode.Add(1)
+			return
+		}
+		b.idlePushes.Add(1)
 	}
 	select {
 	case s.out <- f:

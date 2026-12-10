@@ -160,6 +160,7 @@ tcp_port = 5000
 
 [host]
 keep_awake = true
+share_heard = true           # report which packets the radio hears (never content) when SIERRA asks
 
 [log]
 level = "info"

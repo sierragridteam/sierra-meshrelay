@@ -444,6 +444,9 @@ func printStatus(d control.StatusDoc) {
 	default:
 		fmt.Println("  Sharing:   on")
 	}
+	if d.SharesHeard {
+		fmt.Printf("  Heard packets: reported to SIERRA (%d so far; never their content). To stop: share_heard = false under [host]\n", d.HeardSent)
+	}
 }
 
 // --- install, uninstall ---------------------------------------------------------

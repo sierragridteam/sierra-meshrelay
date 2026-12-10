@@ -155,21 +155,25 @@ func (lr *localRelay) waitGateway(name, what string, cond func(gatewayDetail) bo
 }
 
 // startBridge runs a real bridge for gateway against lr, linked to node.
-func startBridge(t *testing.T, lr *localRelay, gateway, token string, node *fakenode.Node) (*bridge.Bridge, func()) {
+func startBridge(t *testing.T, lr *localRelay, gateway, token string, node *fakenode.Node, tune ...func(*bridge.Options)) (*bridge.Bridge, func()) {
 	t.Helper()
 	cfg := config.Default()
 	cfg.Gateway, cfg.Relay, cfg.Token = gateway, lr.wsBase(), token
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	b := bridge.New(bridge.Options{
+	opts := bridge.Options{
 		Config: cfg, Opener: nodelink.TCP{Host: "127.0.0.1", Port: node.Addr().Port},
 		Log:          slog.New(slog.NewTextHandler(testWriter{t}, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		Version:      "e2e",
 		NodeRetryMin: 20 * time.Millisecond, NodeRetryMax: 100 * time.Millisecond,
 		Backoff: &bridge.Backoff{Min: 20 * time.Millisecond, Max: 200 * time.Millisecond,
 			ResetAfter: time.Minute, AuthWait: time.Hour, UpgradeWait: time.Hour},
-	})
+	}
+	for _, f := range tune {
+		f(&opts)
+	}
+	b := bridge.New(opts)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); b.Run(ctx) }()

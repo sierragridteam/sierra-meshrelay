@@ -114,6 +114,16 @@ A host shares a repeater with SIERRA so the relay can log in to it over the mesh
 - **Adverts for islands.** A check also exports the repeater's last signed advert from the gateway's node (`CMD_EXPORT_CONTACT`, `RepeaterCheck.Advert`). sierra-data's poller forwards it to the Grid's `mesh.packet` stream, which verifies the signature, so a repeater whose adverts never reach the wider mesh can still be established.
 - **Package `meshops`** holds the companion operations (contacts, login, status, telemetry, clock), usable over any transport; `meshops/meshsim` is a fake node with repeaters for tests. `Relay.Use` runs them under a lease, and `Relay.CheckRepeater` is the whole check.
 
+### Listening (implementation)
+
+With `Config.Listen` (`heard`, `pushes`; empty by default) the relay asks each bridge that offers it to pass along what its node does while nobody holds a lease: see [PROTOCOL.md](../PROTOCOL.md#listening-hellolisten-welcomelisten-heard). The relay keeps none of it. It hands each binary response (`Push`) and each batch of heard records (`Heard`) to the `Listener` the embedding program sets with `Relay.SetListener`, on the goroutine reading that bridge's socket and outside the relay's lock.
+
+- **Attributed to the radio.** Both carry the gateway's pinned pubkey, and only while the connected node is that one. A push or a heard message from an unpinned or mismatching node is dropped.
+- **Times on the relay's clock.** A heard message's times are the bridge's; the relay shifts them by the difference between the bridge's clock and its own when the message arrived (`Heard.Skew`). A message more than a day out, or whose stretch doesn't hold together, is dropped; a record that doesn't parse is counted in `Lost`.
+- **Pushes during a lease** reach the lease holder as always and are copied to the listener (`Push.Leased`).
+- **Visible to admins.** `GET /gateways` shows `listening` per live session; the metrics count `pushes_total` and `heard_packets_total`.
+- **Hosts.** Turning `heard` on for a deployment makes every bridge with `share_heard` (the default) report. Tell hosts before turning it on.
+
 ### Pause (implementation)
 
 `node_status` with `state: "paused"` ends any lease at once with `lease_ending` reason `host_paused` (`in_s: 0`), and new clients get `gateway_status` (carrying `until`) then `error` `node_paused`. The public status reports `node_state: "paused"` and `ready: false`. Leases are available again as soon as the bridge reports `connected`.

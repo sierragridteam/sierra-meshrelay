@@ -161,6 +161,10 @@ type StatusDoc struct {
 	PauseUntil      *time.Time `json:"pause_until,omitempty"` // absent while paused: until resumed
 	ClientAttached  bool       `json:"client_attached"`
 	LastMeshTraffic *time.Time `json:"last_mesh_traffic,omitempty"`
+	// SharesHeard says SIERRA asked which packets the radio hears and this
+	// bridge reports them (host.share_heard); HeardSent counts them.
+	SharesHeard bool  `json:"shares_heard"`
+	HeardSent   int64 `json:"heard_sent,omitempty"`
 	// NodeDownSince is when the node became unavailable, while it is.
 	NodeDownSince *time.Time `json:"node_down_since,omitempty"`
 }
@@ -182,6 +186,7 @@ func Describe(st bridge.Status, gateway, version string) StatusDoc {
 	d := StatusDoc{
 		Gateway: gateway, Version: version, RelayConnected: st.RelayConnected,
 		Paused: st.Paused, ClientAttached: st.Attached,
+		SharesHeard: st.SharesHeard, HeardSent: st.HeardSent,
 		Node: NodeDoc{State: st.Node.State, Name: st.Node.Name, Model: st.Node.Model, FW: st.Node.FW,
 			Pubkey: st.Node.Pubkey, Link: st.LinkKind, Detail: st.LinkDetail, Error: st.Node.Error},
 	}

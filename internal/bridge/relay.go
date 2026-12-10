@@ -25,6 +25,9 @@ type session struct {
 	out   chan []byte   // node → relay frames, drained by the writer
 	done  chan struct{} // closed when the session ends
 
+	// What the relay asked for and this bridge offers (welcome.listen).
+	pushes, heard bool
+
 	mu     sync.Mutex
 	leases map[string]string // lease id → client name
 }
@@ -117,7 +120,7 @@ func (b *Bridge) relaySession(ctx context.Context) (res SessionResult) {
 	node, link, ver, _ := b.nodeSnapshot()
 	hello := meshproto.Hello{
 		Type: meshproto.TypeHello, Protocol: meshproto.Version, Gateway: b.opts.Config.Gateway,
-		Agent: b.agent(), Link: link, Node: helloNode(node),
+		Agent: b.agent(), Link: link, Node: helloNode(node), Listen: b.offers(),
 	}
 	if res.Err = writeJSON(ctx, conn, hello); res.Err != nil {
 		return res
@@ -143,6 +146,7 @@ func (b *Bridge) relaySession(ctx context.Context) (res SessionResult) {
 	ioCtx, cancelIO := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelIO()
 	s := &session{conn: conn, ioCtx: ioCtx, out: make(chan []byte, b.opts.OutQueue), done: make(chan struct{}), leases: map[string]string{}}
+	b.agreed(s, welcome.Listen)
 	sctx, cancel := context.WithCancelCause(ctx)
 	b.mu.Lock()
 	b.session, b.relayClass = s, ClassRetry
@@ -179,6 +183,9 @@ func (b *Bridge) relaySession(ctx context.Context) (res SessionResult) {
 	run(func(ctx context.Context) error { return pingLoop(ctx, s, pingEvery) })
 	if b.opts.Diag != nil {
 		run(func(ctx context.Context) error { return b.logLoop(ctx, s) })
+	}
+	if s.heard {
+		run(func(ctx context.Context) error { return b.heardLoop(ctx, s) })
 	}
 
 	<-sctx.Done()
