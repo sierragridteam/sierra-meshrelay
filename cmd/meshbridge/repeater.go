@@ -56,9 +56,10 @@ const repeaterWarning = `Before you share it:
 func accessAdvice(access string) string {
 	switch access {
 	case "admin":
-		return "\nThat was the admin password. SIERRA only reads the repeater, so a read-only password\n" +
-			"is enough (firmware 1.19: set ro.password …, or set guest.password … on older\n" +
-			"firmware): set one on the repeater, then run this again with it.\n"
+		return "\nThe repeater treats the node as an admin: that was the admin password, or the node\n" +
+			"logged in with it before (the repeater remembers). SIERRA only reads the repeater, so a\n" +
+			"read-only password is enough (firmware 1.19: set ro.password …, or set guest.password …\n" +
+			"on older firmware). If you gave the admin password, set one of those and run this again.\n"
 	case "guest":
 		return "\nThat was a guest password: SIERRA will ask the repeater for its status on a schedule.\n" +
 			"On firmware 1.19 a read-only password (set ro.password …) lets the repeater report\n" +

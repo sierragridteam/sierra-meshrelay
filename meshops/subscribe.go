@@ -14,7 +14,11 @@ import (
 // repeater sends its telemetry on its own whenever a watched value has moved
 // by more than the client's threshold, checked once a minute. A subscription
 // lasts at most an hour and is kept in the repeater's memory only: subscribe
-// again to renew it, and after the repeater restarts.
+// again to renew it, and after the repeater restarts. The repeater measures
+// change from its last push to that client, which a renewal doesn't reset;
+// to a client it has never pushed to, it pushes at its next look.
+//
+// The node only hears a push from a repeater it has as a contact.
 //
 // Verified against MeshCore v1.19.0: simple_repeater/MyMesh.cpp
 // (REQ_TYPE_SUBSCRIBE, the push in loop()) and companion_radio/MyMesh.cpp
@@ -62,7 +66,7 @@ func (d Delta) encode() ([]byte, error) {
 	default:
 		return nil, fmt.Errorf("meshops: no threshold encoding for LPP type %d", d.Type)
 	}
-	if raw < 1 || raw > math.MaxInt16 {
+	if !(raw >= 1 && raw <= math.MaxInt16) { // also refuses NaN
 		return nil, fmt.Errorf("meshops: threshold %g out of range for LPP type %d", d.Value, d.Type)
 	}
 	return binary.BigEndian.AppendUint16([]byte{d.Channel, d.Type}, uint16(math.Round(raw))), nil
@@ -71,10 +75,14 @@ func (d Delta) encode() ([]byte, error) {
 // Subscription is what to ask a repeater for.
 type Subscription struct {
 	// Tag comes back at the front of every push. A push doesn't say which
-	// repeater sent it, so use a different tag for each.
+	// repeater sent it, so use a different tag for each: random bytes, not
+	// zero (the companion would take a zero-tagged push for an answer to a
+	// request it never made) and not a clock reading (the companion tags
+	// its own requests with its clock, and Subscribe finds its answer by
+	// that tag).
 	Tag [4]byte
-	// For is how long the subscription should last; the repeater caps it at
-	// MaxSubscription.
+	// For is how long the subscription should last; zero, or more than
+	// MaxSubscription, means MaxSubscription.
 	For    time.Duration
 	Deltas []Delta
 }
@@ -128,7 +136,13 @@ func (s *Session) Subscribe(ctx context.Context, pubkey string, sub Subscription
 	if len(deltas) < 3 || len(deltas) > maxDeltaBytes {
 		return Granted{}, fmt.Errorf("meshops: %d bytes of thresholds; a repeater takes 3 to %d", len(deltas), maxDeltaBytes)
 	}
-	secs := min(max(sub.For, time.Second), MaxSubscription) / time.Second
+	if sub.Tag == ([4]byte{}) {
+		return Granted{}, errors.New("meshops: a subscription needs a tag that isn't zero")
+	}
+	if sub.For <= 0 || sub.For > MaxSubscription {
+		sub.For = MaxSubscription
+	}
+	secs := max(sub.For, time.Second) / time.Second
 	// type, push tag(4), timeout secs(2), reserved, thresholds length, thresholds.
 	req := append([]byte{reqSubscribe}, sub.Tag[:]...)
 	req = binary.LittleEndian.AppendUint16(req, uint16(secs))
@@ -167,13 +181,38 @@ type PushReading struct {
 	Telemetry
 }
 
+// looksLikePush says whether b, a response minus its tag, is a telemetry
+// push: a timestamp, then Cayenne LPP entries of known types that fill it
+// exactly (but for zero padding), the repeater's own voltage among them. A
+// status reply doesn't read as that: its signed fields aren't LPP types.
+func looksLikePush(b []byte) bool {
+	if len(b) < 4+4 {
+		return false
+	}
+	voltage := false
+	for b = b[4:]; len(b) > 0; {
+		if len(bytes.TrimRight(b, "\x00")) == 0 {
+			break
+		}
+		if len(b) < 2 {
+			return false
+		}
+		n, ok := lppSize[b[1]]
+		if !ok || len(b) < 2+n {
+			return false
+		}
+		voltage = voltage || (b[0] == telemChanSelf && b[1] == lppVoltage)
+		b = b[2+n:]
+	}
+	return voltage
+}
+
 // ParsePush reads a telemetry push: what follows the tag in the node's
 // PUSH_CODE_BINARY_RESPONSE frame. It reports false if that isn't a
 // timestamp and at least one value it knows.
 func ParsePush(data []byte) (PushReading, bool) {
-	if len(data) < 4+4 {
+	if !looksLikePush(data) {
 		return PushReading{}, false
 	}
-	p := PushReading{At: time.Unix(int64(binary.LittleEndian.Uint32(data)), 0), Telemetry: ParseLPP(data[4:])}
-	return p, p.Voltage != nil || p.TemperatureC != nil
+	return PushReading{At: time.Unix(int64(binary.LittleEndian.Uint32(data)), 0), Telemetry: ParseLPP(data[4:])}, true
 }

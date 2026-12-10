@@ -326,7 +326,9 @@ type CheckRequest struct {
 	FloodFirst bool
 	// SkipLogin goes straight to the requests: for a repeater this node
 	// logged in to before, which remembers it until it restarts or needs the
-	// room. One that has forgotten doesn't answer.
+	// room. One that has forgotten doesn't answer. Without a login the check
+	// doesn't learn the access level: with Subscribe, the caller must know
+	// the share isn't a guest's, whose subscribe request is never answered.
 	SkipLogin bool
 	// SkipStatus leaves out the status, telemetry and advert reads: with
 	// Subscribe, a renewal and nothing more.
@@ -346,6 +348,13 @@ const (
 	SubscribeNotAllowed = "not_allowed" // logged in as a guest: not asked
 	SubscribeNoReply    = "no_reply"    // no answer: firmware before 1.19, or the request or its answer was lost
 	SubscribeNotGranted = "not_granted" // answered with no lifetime: the repeater has no region to push in
+	// SubscribeNotKnown: the node doesn't keep the repeater as a contact (it
+	// was added for the check and is removed after), and a node only hears
+	// pushes from its contacts. Not asked.
+	SubscribeNotKnown = "not_known"
+	// SubscribeFailed: the request couldn't be made or finished (the node
+	// refused it, the lease ended). Says nothing about the repeater.
+	SubscribeFailed = "failed"
 )
 
 // SubscriptionResult is how a check's subscribe request went.
@@ -381,6 +390,9 @@ func (r *Relay) CheckRepeater(ctx context.Context, req CheckRequest) (RepeaterCh
 	if say == nil {
 		say = func(string) {}
 	}
+	if req.SkipLogin && req.SkipStatus && req.Subscribe == nil {
+		return RepeaterCheck{}, stderrors.New("relay: a check that skips the login and the status and doesn't subscribe checks nothing")
+	}
 	err := r.Use(ctx, LeaseRequest{Gateway: req.Gateway, Client: req.Client, Role: RoleAgent, Priority: req.Priority},
 		func(ctx context.Context, s *meshops.Session) error {
 			say("using " + req.Gateway + "'s node")
@@ -388,6 +400,7 @@ func (r *Relay) CheckRepeater(ctx context.Context, req CheckRequest) (RepeaterCh
 				return err
 			}
 			c, err := s.Contact(ctx, pubkey)
+			kept := true // the node has the repeater as a contact of its own
 			switch {
 			case stderrors.Is(err, meshops.ErrNotFound) && req.OnlyIfKnown:
 				return ErrNotKnown
@@ -396,6 +409,7 @@ func (r *Relay) CheckRepeater(ctx context.Context, req CheckRequest) (RepeaterCh
 				if err := s.AddContact(ctx, meshops.Contact{Pubkey: pubkey, Type: meshops.TypeRepeater, Name: req.Name}); err != nil {
 					return err
 				}
+				kept = false
 				defer func() {
 					cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 					defer cancel()
@@ -460,6 +474,10 @@ func (r *Relay) CheckRepeater(ctx context.Context, req CheckRequest) (RepeaterCh
 			if !req.SkipStatus {
 				step = "status"
 				st, err := s.Status(ctx, pubkey)
+				if stderrors.Is(err, meshops.ErrDisplaced) {
+					// A push took the reply's place: the route works. Once more.
+					st, err = s.Status(ctx, pubkey)
+				}
 				if flood(err) {
 					st, err = s.Status(ctx, pubkey)
 				}
@@ -479,7 +497,10 @@ func (r *Relay) CheckRepeater(ctx context.Context, req CheckRequest) (RepeaterCh
 				step = "subscribe"
 				sub := &SubscriptionResult{Outcome: SubscribeNotAllowed}
 				res.Subscription = sub
-				if canSubscribe {
+				switch {
+				case !kept:
+					sub.Outcome = SubscribeNotKnown
+				case canSubscribe:
 					say("asking the repeater to report changes by itself")
 					g, err := s.Subscribe(ctx, pubkey, *req.Subscribe)
 					switch {
@@ -493,7 +514,12 @@ func (r *Relay) CheckRepeater(ctx context.Context, req CheckRequest) (RepeaterCh
 							return err // a renewal that went unanswered says nothing else
 						}
 					default:
-						return err
+						sub.Outcome = SubscribeFailed
+						if req.SkipStatus {
+							return err
+						}
+						logging.Warnw(r.ctx, "repeater check: the subscribe request failed", "gateway", req.Gateway,
+							"repeater", pubkey, "error", err.Error())
 					}
 				}
 			}

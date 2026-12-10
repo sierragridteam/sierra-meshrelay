@@ -584,32 +584,29 @@ func ParseStatus(b []byte) Status {
 	return s
 }
 
-// minStatusLen is the shortest RepeaterStats a repeater has ever sent (the
-// struct before its later fields were added).
-const minStatusLen = 40
+// ErrDisplaced means a telemetry push from the repeater arrived in place of
+// the reply. The companion matches a status reply by the sender's key
+// alone (firmware 1.19, companion_radio onContactResponse), so a push from a
+// subscribed repeater that arrives while a status request is out is handed
+// over as the status, and the companion stops waiting for the real one. The
+// route is fine and the repeater is alive: ask again, without flooding.
+var ErrDisplaced = errors.New("a telemetry push arrived in place of the reply")
 
-// Status asks a repeater for its status. Guests may ask; log in first.
-//
-// The companion matches a status reply by the sender's key alone, so a
-// telemetry push from the same repeater that arrives while the request is
-// out is handed over as the status (firmware 1.19, companion_radio
-// onContactResponse). A push is a timestamp and a few telemetry values, far
-// shorter than the status struct: such a frame is passed over and the wait
-// goes on. The real reply is then usually lost (the companion has stopped
-// waiting), and the request ends as unanswered.
+// Status asks a repeater for its status. Guests may ask; log in first. It
+// returns ErrDisplaced when a push took the reply's place.
 func (s *Session) Status(ctx context.Context, pubkey string) (Status, error) {
 	pk, err := decodePubkey(pubkey)
 	if err != nil {
 		return Status{}, err
 	}
-	f, err := s.meshExchange(ctx, append([]byte{cmdSendStatusReq}, pk...), func(_, f []byte) bool {
-		return len(f) >= 2+pushPrefixLen+minStatusLen && f[0] == pushStatusResponse &&
-			bytes.Equal(f[2:2+pushPrefixLen], pk[:pushPrefixLen])
-	})
+	f, err := s.meshRequest(ctx, append([]byte{cmdSendStatusReq}, pk...), pk, pushStatusResponse)
 	if err != nil {
 		return Status{}, err
 	}
 	// code, reserved, 6-byte prefix, then the reply minus its 4-byte tag.
+	if looksLikePush(f[2+pushPrefixLen:]) {
+		return Status{}, ErrDisplaced
+	}
 	return ParseStatus(f[2+pushPrefixLen:]), nil
 }
 

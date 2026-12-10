@@ -25,6 +25,9 @@ type Repeater struct {
 	// NoSubscribe makes it firmware before 1.19: a subscribe request gets no
 	// answer.
 	NoSubscribe bool
+	// Sensors is more Cayenne LPP its telemetry carries after its own
+	// voltage and temperature (a board with current or environment sensors).
+	Sensors []byte
 	// Region is its default region. Without one it refuses a subscription
 	// (no scope to push in).
 	Region string
@@ -70,8 +73,9 @@ type sub struct {
 	expires time.Time
 	voltage uint16 // thresholds in LPP units (0.01 V, 0.1 °C); 0: not watched
 	temp    uint16
-	lastV   uint16 // what the last push (or the subscribe) carried
+	lastV   uint16 // what the last push carried
 	lastT   int16
+	pushed  bool // false until the first push
 }
 
 type contact struct {
@@ -134,12 +138,23 @@ func (n *Node) Update(pubkey string, fn func(*Repeater)) {
 }
 
 // Restart restarts a repeater: it forgets who was logged in with a shared
-// password and every subscription, as the firmware keeps both in memory.
+// password and every subscription, as the firmware keeps both in memory. A
+// node that logged in with the admin password is saved, and stays admin.
 func (n *Node) Restart(pubkey string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	delete(n.roles, pubkey)
+	if n.roles[pubkey] != 3 {
+		delete(n.roles, pubkey)
+	}
 	delete(n.subs, pubkey)
+}
+
+// Counts returns Logins, StatusReqs and Subscribes, safely while the node
+// is serving.
+func (n *Node) Counts() (logins, statusReqs, subscribes int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.Logins, n.StatusReqs, n.Subscribes
 }
 
 // Subscribed reports whether a repeater holds a live subscription for this
@@ -155,10 +170,12 @@ func (n *Node) Subscribed(pubkey string) ([4]byte, bool) {
 }
 
 // Tick is a repeater's once-a-minute look at its sensors: each one with a
-// live subscription whose watched value moved past its threshold sends a
-// push, which the node hands on as PUSH_CODE_BINARY_RESPONSE (or, while it
-// awaits a status reply from that repeater, as that reply). It returns how
-// many were sent.
+// live subscription whose watched value moved past its threshold since its
+// last push sends one (the first look after a first subscribe always does:
+// there is no last push to compare with). The node hands it on as
+// PUSH_CODE_BINARY_RESPONSE or, while it awaits a status reply from that
+// repeater, as that reply; a node that doesn't have the repeater as a
+// contact can't read it and hands on nothing. It returns how many were sent.
 func (n *Node) Tick() int {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -170,10 +187,15 @@ func (n *Node) Tick() int {
 		}
 		v, t := r.lppValues()
 		moved := func(a, b int, min uint16) bool { return min > 0 && max(a-b, b-a) > int(min) }
-		if !moved(int(v), int(s.lastV), s.voltage) && !moved(int(t), int(s.lastT), s.temp) {
+		if s.pushed && !moved(int(v), int(s.lastV), s.voltage) && !moved(int(t), int(s.lastT), s.temp) {
 			continue
 		}
-		s.lastV, s.lastT = v, t
+		s.lastV, s.lastT, s.pushed = v, t, true
+		n.Pushes++
+		sent++
+		if n.find(pk) < 0 {
+			continue // sent, and not readable by this node
+		}
 		body := binary.LittleEndian.AppendUint32(nil, n.now())
 		body = append(body, r.lpp()...)
 		var f []byte
@@ -184,8 +206,6 @@ func (n *Node) Tick() int {
 		} else {
 			f = append(append([]byte{0x8C, 0}, s.tag[:]...), body...)
 		}
-		n.Pushes++
-		sent++
 		out := n.out
 		time.AfterFunc(n.MeshDelay, func() { out(f) })
 	}
@@ -353,6 +373,11 @@ func (n *Node) Handle(f []byte, reply func([]byte)) bool {
 			case pw == r.AdminPassword && pw != "":
 				push = append(append([]byte{0x85, 1}, prefix...), 0, 0, 0, 0, 3, 2)
 				n.roles[pk] = 3
+			case (pw == r.ROPassword && pw != "" && !r.NoSubscribe || pw == r.GuestPassword) && n.roles[pk] == 3:
+				// A node saved as admin stays admin whatever shared
+				// password it uses later (handleLoginReq: "shared passwords
+				// don't change saved entries").
+				push = append(append([]byte{0x85, 1}, prefix...), 0, 0, 0, 0, 3, 2)
 			case pw == r.ROPassword && pw != "" && !r.NoSubscribe:
 				push = append(append([]byte{0x85, 0}, prefix...), 0, 0, 0, 0, 1, 2)
 				n.roles[pk] = 1
@@ -428,7 +453,9 @@ func (n *Node) Handle(f []byte, reply func([]byte)) bool {
 						s.temp = binary.BigEndian.Uint16(d[2:])
 					}
 				}
-				s.lastV, s.lastT = r.lppValues()
+				if old := n.subs[pk]; old != nil { // a renewal keeps what was last pushed
+					s.lastV, s.lastT, s.pushed = old.lastV, old.lastT, old.pushed
+				}
 				n.subs[pk] = s
 				resp = append(binary.LittleEndian.AppendUint16(nil, secs), 0, 0)
 				resp = append(resp, r.Region...)
@@ -469,7 +496,7 @@ func (r *Repeater) stats() []byte {
 func (r *Repeater) lpp() []byte {
 	v, ti := r.lppValues()
 	t := uint16(ti)
-	return []byte{1, 116, byte(v >> 8), byte(v), 1, 103, byte(t >> 8), byte(t)}
+	return append([]byte{1, 116, byte(v >> 8), byte(v), 1, 103, byte(t >> 8), byte(t)}, r.Sensors...)
 }
 
 func contactFrame(c contact) []byte {

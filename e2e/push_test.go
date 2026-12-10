@@ -40,56 +40,109 @@ func TestTelemetryPushEndToEnd(t *testing.T) {
 		t.Fatalf("check: %+v (subscription %+v) %v", res, res.Subscription, err)
 	}
 	lr.waitGateway("cabin", "lease released", func(d gatewayDetail) bool { return d.Lease == nil })
-	// The subscribe's own answer, seen during the lease, reached the listener
-	// too; it isn't a reading.
 	pushesSeen := func() []relay.Push {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		return append([]relay.Push(nil), l.pushes...)
 	}
-	for _, p := range pushesSeen() {
-		if _, ok := meshops.ParsePush(p.Data); ok && p.Tag == sub.Tag {
-			t.Fatalf("a reading before anything changed: %+v", p)
+	// readings are the telemetry pushes that reached the listener while
+	// nobody held the gateway. The subscribe's own answer, seen during the
+	// lease, reached it too, and isn't one.
+	readings := func() (out []meshops.PushReading) {
+		for _, p := range pushesSeen() {
+			if r, ok := meshops.ParsePush(p.Data); ok && p.Tag == sub.Tag && !p.Leased && p.Gateway == "cabin" && p.Pubkey == node.PubkeyHex() {
+				out = append(out, r)
+			}
 		}
+		return out
 	}
-
+	waitReadings := func(n int) meshops.PushReading {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for len(readings()) < n {
+			if time.Now().After(deadline) {
+				t.Fatalf("%d readings reached the listener, want %d: %+v", len(readings()), n, pushesSeen())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if len(readings()) != n {
+			t.Fatalf("%d readings, want %d", len(readings()), n)
+		}
+		return readings()[n-1]
+	}
+	if len(readings()) != 0 {
+		t.Fatalf("a reading before the repeater looked: %+v", readings())
+	}
+	// The repeater's first look pushes: it has nothing to compare with.
+	if mesh.Tick() != 1 {
+		t.Fatal("no first push")
+	}
+	if first := waitReadings(1); *first.Voltage != 4.1 {
+		t.Fatalf("first push %+v", first)
+	}
+	if mesh.Tick() != 0 {
+		t.Fatal("pushed with nothing changed")
+	}
 	mesh.Update(rpt.Pubkey, func(r *meshsim.Repeater) { r.BatteryMV = 3900 })
 	if mesh.Tick() != 1 {
 		t.Fatal("the repeater didn't push")
 	}
-	var got *relay.Push
-	deadline := time.Now().Add(5 * time.Second)
-	for got == nil {
-		for _, p := range pushesSeen() {
-			if p.Tag == sub.Tag && !p.Leased {
-				got = &p
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("no push reached the listener: %+v", pushesSeen())
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	reading, ok := meshops.ParsePush(got.Data)
-	if !ok || *reading.Voltage != 3.9 || *reading.TemperatureC != 5 || got.Gateway != "cabin" || got.Pubkey != node.PubkeyHex() {
-		t.Fatalf("push %+v reads %+v %v", got, reading, ok)
+	reading := waitReadings(2)
+	if *reading.Voltage != 3.9 || *reading.TemperatureC != 5 {
+		t.Fatalf("push reads %+v", reading)
 	}
 
 	// A renewal is one request: no login, no status read.
-	logins, statuses := mesh.Logins, mesh.StatusReqs
+	logins, statuses, _ := mesh.Counts()
 	renew := req
 	renew.SkipLogin, renew.SkipStatus = true, true
 	res, err = lr.relay.CheckRepeater(ctx, renew)
-	if err != nil || res.Subscription.Outcome != relay.SubscribeGranted || res.Status != nil || res.Access != "" ||
-		mesh.Logins != logins || mesh.StatusReqs != statuses {
-		t.Fatalf("renewal: %+v (subscription %+v) %v; logins %d, status reads %d", res, res.Subscription, err, mesh.Logins-logins, mesh.StatusReqs-statuses)
+	if l, st, _ := mesh.Counts(); err != nil || res.Subscription.Outcome != relay.SubscribeGranted || res.Status != nil ||
+		res.Access != "" || l != logins || st != statuses {
+		t.Fatalf("renewal: %+v (subscription %+v) %v; logins %d, status reads %d", res, res.Subscription, err, l-logins, st-statuses)
 	}
 	// A status read alone works the same way.
 	only := req
 	only.SkipLogin, only.Subscribe = true, nil
-	if res, err = lr.relay.CheckRepeater(ctx, only); err != nil || *res.Status.BatteryMilliVolts != 3900 || res.Subscription != nil || mesh.Logins != logins {
+	if l, _, _ := mesh.Counts(); func() bool { res, err = lr.relay.CheckRepeater(ctx, only); return true }() &&
+		(err != nil || *res.Status.BatteryMilliVolts != 3900 || res.Subscription != nil) {
 		t.Fatalf("status only: %+v %v", res, err)
+	} else if l2, _, _ := mesh.Counts(); l2 != logins || l != logins {
+		t.Fatalf("status only logged in")
 	}
+	// A check that asks for nothing is refused before it takes the gateway.
+	nothing := only
+	nothing.SkipStatus = true
+	if _, err = lr.relay.CheckRepeater(ctx, nothing); err == nil {
+		t.Fatal("a check of nothing succeeded")
+	}
+
+	// A push that lands while the status read is out takes its reply's
+	// place. The read is asked once more; the working route isn't reset.
+	mesh.MeshDelay = 80 * time.Millisecond
+	mesh.Update(rpt.Pubkey, func(r *meshsim.Repeater) { r.BatteryMV = 3700 })
+	stop := make(chan struct{})
+	_, st0, _ := mesh.Counts()
+	go func() {
+		for ; ; time.Sleep(2 * time.Millisecond) {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, st, _ := mesh.Counts(); st > st0 {
+				mesh.Tick()
+				return
+			}
+		}
+	}()
+	_, before, _ := mesh.Counts()
+	res, err = lr.relay.CheckRepeater(ctx, only)
+	close(stop)
+	if _, after, _ := mesh.Counts(); err != nil || *res.Status.BatteryMilliVolts != 3700 || res.PathReset || after-before != 2 {
+		t.Fatalf("push during the status read: %+v %v (path reset %v, %d status requests)", res, err, res.PathReset, after-before)
+	}
+	mesh.MeshDelay = 20 * time.Millisecond
 
 	// The repeater restarted: it has forgotten the login, so a renewal goes
 	// unanswered and the check fails as such. A full check subscribes again.
@@ -101,26 +154,62 @@ func TestTelemetryPushEndToEnd(t *testing.T) {
 		t.Fatalf("after a restart: %+v %v", res.Subscription, err)
 	}
 
-	// The ones that can't: each still gives its readings.
-	for name, c := range map[string]struct {
-		password string
-		change   func(*meshsim.Repeater)
-		want     string
+	// The ones that can't: each still gives its readings. In this order: the
+	// admin login is last, because the repeater saves this node as an admin
+	// from then on.
+	for _, c := range []struct {
+		name, password string
+		change         func(*meshsim.Repeater)
+		want           string
 	}{
-		"a guest password":      {"g", func(*meshsim.Repeater) {}, relay.SubscribeNotAllowed},
-		"no region":             {"adm", func(r *meshsim.Repeater) { r.Region = "" }, relay.SubscribeNotGranted},
-		"firmware before 1.19":  {"adm", func(r *meshsim.Repeater) { r.NoSubscribe = true }, relay.SubscribeNoReply},
-		"before 1.19, ro wrong": {"g", func(r *meshsim.Repeater) { r.NoSubscribe = true }, relay.SubscribeNotAllowed},
+		{"a guest password", "g", func(*meshsim.Repeater) {}, relay.SubscribeNotAllowed},
+		{"no region", "ro", func(r *meshsim.Repeater) { r.Region = "" }, relay.SubscribeNotGranted},
+		{"before 1.19, guest", "g", func(r *meshsim.Repeater) { r.NoSubscribe = true }, relay.SubscribeNotAllowed},
+		{"before 1.19, admin", "adm", func(r *meshsim.Repeater) { r.NoSubscribe = true }, relay.SubscribeNoReply},
 	} {
+		mesh.Restart(rpt.Pubkey)
 		mesh.Update(rpt.Pubkey, func(r *meshsim.Repeater) { r.Region, r.NoSubscribe = "COA", false; c.change(r) })
-		before := mesh.Subscribes
+		_, _, before := mesh.Counts()
 		req.Password = c.password
 		res, err := lr.relay.CheckRepeater(ctx, req)
 		if err != nil || res.Status == nil || res.Subscription == nil || res.Subscription.Outcome != c.want {
-			t.Fatalf("%s: %+v (subscription %+v) %v", name, res, res.Subscription, err)
+			t.Fatalf("%s: %+v (subscription %+v) %v", c.name, res, res.Subscription, err)
 		}
-		if c.want == relay.SubscribeNotAllowed && mesh.Subscribes != before {
-			t.Fatalf("%s: a request went out that the repeater wouldn't answer", name)
+		if _, _, after := mesh.Counts(); c.want == relay.SubscribeNotAllowed && after != before {
+			t.Fatalf("%s: a request went out that the repeater wouldn't answer", c.name)
 		}
+	}
+}
+
+// A read-only password means nothing to firmware before 1.19: the login is
+// refused, and the check says so.
+func TestReadOnlyPasswordOnOldFirmware(t *testing.T) {
+	lr := startRelay(t, withSecretKey)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rpt := &meshsim.Repeater{Pubkey: hexKey("d"), Name: "Peak", GuestPassword: "g", ROPassword: "ro", NoSubscribe: true, BatteryMV: 4100}
+	startBridge(t, lr, "cabin", lr.createGateway("cabin"), startMeshNode(t, "cabin", meshsim.New(rpt)))
+	lr.waitGateway("cabin", "online", connected)
+	_, err := lr.relay.CheckRepeater(ctx, relay.CheckRequest{Gateway: "cabin", Client: "telemetry", Pubkey: rpt.Pubkey, Password: "ro", OnlyIfKnown: true})
+	if !errors.Is(err, meshops.ErrLoginFailed) {
+		t.Fatalf("read-only password on 1.18: %v", err)
+	}
+}
+
+// A check that adds the repeater to the node's contacts, and removes it
+// after, doesn't subscribe: the node couldn't read the pushes.
+func TestNoSubscriptionThroughATemporaryContact(t *testing.T) {
+	lr := startRelay(t, withSecretKey)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rpt := &meshsim.Repeater{Pubkey: hexKey("d"), Name: "Peak", ROPassword: "ro", Region: "COA", BatteryMV: 4100}
+	mesh := meshsim.New() // in range, not a contact
+	mesh.AddInRange(rpt)
+	startBridge(t, lr, "cabin", lr.createGateway("cabin"), startMeshNode(t, "cabin", mesh))
+	lr.waitGateway("cabin", "online", connected)
+	res, err := lr.relay.CheckRepeater(ctx, relay.CheckRequest{Gateway: "cabin", Client: "telemetry", Pubkey: rpt.Pubkey, Password: "ro",
+		Subscribe: &meshops.Subscription{Tag: [4]byte{1, 2, 3, 4}, Deltas: []meshops.Delta{meshops.VoltageDelta(0.05)}}})
+	if _, _, subs := mesh.Counts(); err != nil || res.Status == nil || res.Subscription.Outcome != relay.SubscribeNotKnown || subs != 0 || mesh.HasContact(rpt.Pubkey) {
+		t.Fatalf("%+v (subscription %+v) %v; %d subscribe requests", res, res.Subscription, err, subs)
 	}
 }
