@@ -28,6 +28,7 @@ Why this split:
 | Shared repeaters (`gateway/repeaters`) | Done | Done (`meshbridge repeater`) | n/a |
 | Bridge logs (`log`) | Done | Done (`host.send_logs`) | n/a |
 | Updates (`update_available`) | Done (`PUT /bridge-update`) | Done (signed releases; `host.auto_update`) | n/a |
+| Listening with no client attached (`listen`, `heard`) | Done (`Config.Listen`, `Listener`) | Done (`host.share_heard`) | n/a |
 | Leave, diagnostics bundle | Not yet built | Not started | n/a |
 | Client tickets (browser auth) | Not yet built | n/a | Not started |
 | Client relay transport | n/a | `connect` shim done | Not started |
@@ -131,7 +132,8 @@ A refused command never reaches the node. The lease holder gets `RESP_CODE_DISAB
   "gateway": "avery-ridge",
   "agent": { "name": "meshbridge", "version": "0.3.1", "os": "linux", "arch": "arm64" },
   "link": { "kind": "serial", "detail": "/dev/ttyACM0" },
-  "node": { "state": "connected", "pubkey": "a1b2…64 hex", "name": "SIERRA-GW-avery-ridge", "fw": "1.18.0", "model": "Heltec V4" }
+  "node": { "state": "connected", "pubkey": "a1b2…64 hex", "name": "SIERRA-GW-avery-ridge", "fw": "1.18.0", "model": "Heltec V4" },
+  "listen": ["heard", "pushes"]
 }
 ```
 
@@ -142,15 +144,16 @@ A refused command never reaches the node. The lease holder gets `RESP_CODE_DISAB
   - `mismatch`: the node's pubkey doesn't match the bridge's configured `expected_pubkey`.
   - `paused`: the host paused sharing, and the bridge has released the node. Include `"until": "<RFC 3339 time>"`.
 - When `node.state` isn't `connected`, `pubkey`, `name`, `fw`, and `model` may be omitted.
+- `listen` (optional) is what the bridge can pass along while no client is attached. See Listening below.
 - The relay closes the socket with 4003 if `hello` doesn't arrive within 10 seconds.
 
 ### `welcome` (relay → bridge)
 
 ```json
-{ "type": "welcome", "session": "s_7f3c…", "ping_interval_s": 25, "server_time": "2026-11-03T22:51:00Z" }
+{ "type": "welcome", "session": "s_7f3c…", "ping_interval_s": 25, "server_time": "2026-11-03T22:51:00Z", "listen": ["pushes"] }
 ```
 
-The bridge must not send binary messages before `welcome`.
+The bridge must not send binary messages before `welcome`. `listen` (optional) is what the relay wants of `hello.listen`.
 
 ### `node_status` (bridge → relay, on any change)
 
@@ -188,7 +191,48 @@ Counters run from bridge start. `frames_from_node` counts every frame read from 
 { "type": "detach", "lease": "l_91ad…" }
 ```
 
-Informational: tells the bridge a client started or stopped using the node. The bridge logs these. If no client is attached, the bridge drops frames that arrive from the node, except for its own identity check.
+Informational: tells the bridge a client started or stopped using the node. The bridge logs these. If no client is attached, the bridge drops frames that arrive from the node, except for its own identity check and for what it was asked to listen for (below).
+
+### Listening: `hello.listen`, `welcome.listen`, `heard`
+
+A node's radio hears the mesh all the time, and some answers arrive when nobody asked just then (a repeater's telemetry push). A bridge can pass two things along while no client is attached:
+
+- `hello.listen` is what the bridge offers. `welcome.listen` is what the relay wants of that. The bridge does only what both name. Either side may omit the field: then nothing is passed along, as before this existed. Unknown names are ignored.
+- **`pushes`**: while no client is attached, the bridge forwards binary messages whose companion code is `PUSH_CODE_BINARY_RESPONSE` (`0x8C`), and nothing else. With a client attached every frame goes to it as always; the relay copies the `0x8C` ones to its listener.
+- **`heard`**: the bridge reduces each `PUSH_CODE_LOG_RX_DATA` (`0x88`) frame to a record, on the host's machine, and sends records in `heard` messages, whether or not a client is attached. The frame itself is never forwarded for this. A host turns it off with `host.share_heard = false`; the bridge then doesn't offer it.
+
+```json
+{ "type": "heard", "boot": "5f1c09a2d47be310", "seq": 412, "node": "a1b2…64 hex",
+  "from": 1765400000000, "to": 1765400005000, "now": 1765400005010, "lost": 2,
+  "packets": [ { "t": 1765400001200, "hash": "6caca94c6595976e", "route": 1, "kind": 5, "hops": 2,
+                 "hash_size": 1, "path": "aabb", "snr": -4.5, "rssi": -97, "channel": "a1" } ] }
+{ "type": "heard_ack", "seq": 412 }
+```
+
+| Field | Meaning |
+|---|---|
+| `boot`, `seq` | `boot` names one run of the bridge; `seq` counts its heard messages from 1. The relay answers every heard message it can read with `heard_ack` carrying its `seq`. |
+| `node` | The pubkey of the node that heard: the one connected over the stretch. It may be gone, or replaced, by the time the message is sent. |
+| `from`, `to` | The stretch of listening this message covers, Unix ms by the bridge's clock. Messages of one stretch follow each other without a gap (`from` equals the last `to`). A stretch is one unbroken link to one node: it ends when the link drops or the host pauses. |
+| `now` | When the bridge sent the message. The relay uses it to correct a wrong bridge clock. |
+| `lost` | Packets received in the stretch so far that are in no message: the bridge had no room to keep them. Omitted when none. |
+| `t` | When the bridge read the packet from the node. |
+| `hash` | The firmware's packet hash, 16 hex characters: the first 8 bytes of SHA-256 over the payload type and payload (for a trace, the path length too). The same for every copy of a packet. |
+| `route`, `kind` | The packet header's route type (0 to 3) and payload type. |
+| `hops`, `hash_size`, `path` | The path as received: hop count, bytes per hop, and the hops in hex. `scoped` is true when the packet carried transport codes. |
+| `snr`, `rssi` | dB and dBm at this radio. |
+| `channel` | For a channel packet (kinds 5 and 6), its 1-byte channel hash. |
+
+Rules:
+- **A record holds nothing of the payload.** No text, no ciphertext, and for a direct message neither the source nor the destination hash. Verified against MeshCore v1.19.0 `Packet.cpp` (`writeTo`, `calculatePacketHash`) and `docs/packet_format.md`.
+- A message carries at most 24 records. The bridge sends what it has every 5 s, and a message with no records once a minute, so that a quiet radio isn't mistaken for a bridge that wasn't listening. **Time no message covers is time the bridge wasn't listening**, and must be read as unknown, never as "heard nothing".
+- **Acknowledged, one at a time.** The bridge sends one heard message and waits for its `heard_ack` before the next; a write that succeeded isn't delivery. Until it is acknowledged the bridge sends the same message again, unchanged but for `now`: every 45 s on the session, and at the first send of the next. A bridge must not send a later `seq` while an earlier one is unacknowledged: the relay takes them in order and treats a lower `seq` than it has taken as a repeat. The relay takes a `seq` it has already taken from that `boot` by acknowledging it again and nothing more, so a message is handed on once while the relay runs. A relay restart forgets what it took, so whoever stores the records must tolerate a repeat, keyed by `node`, `boot`, `seq` and the record's place in `packets` as sent (not by its time, which the relay estimates anew).
+- The relay acknowledges a message it can't use as well (wrong node, times that don't hold together): it would be no more usable sent again. It does not acknowledge one it has nobody to hand to; the bridge keeps that.
+- **The bridge's clock for these never steps back.** It is the wall clock when the bridge started plus the time it has run, and every `t`, `from`, `to` and `now` is read from it in order, so `from` ≤ `t` ≤ `to` ≤ `now` always holds. It can be wrong by any amount; the relay corrects it from `now`.
+- **Sleep ends a stretch.** The time a computer has run doesn't count the time it slept. The bridge reads its clock every 5 s; when the wall clock has gained more than 5 s on it since the last reading, the bridge takes it that the computer slept: the stretch ends at that last reading, the clock moves up by the gain, and a new stretch starts. A wall clock set forward looks the same and is treated the same; records stamped before it keep times as wrong as the clock was. A wall clock set back changes nothing.
+- While the relay is unreachable the bridge keeps up to 4,096 records and 64 stretches in memory and sends them when it returns. A bridge restart loses them.
+- The bridge keeps nothing until a relay has asked, and forgets what it kept when a relay stops asking.
+- The relay accepts `heard` only on a session it asked, and only for the gateway's pinned node (`node`), whether or not that node is still connected.
 
 ### `relink` (relay → bridge)
 
@@ -397,7 +441,7 @@ The relay can't verify a node's identity (the bridge reports it), so the pin gua
 
 ### Shared repeaters: `gateway/repeaters`
 
-A host shares a MeshCore repeater with SIERRA by giving its password (preferably the guest one). The relay then logs in to it over the mesh, through this gateway or any other in range, to read its status. Before sharing, the bridge must tell the host that any SIERRA gateway in range may be used to log in to the repeater.
+A host shares a MeshCore repeater with SIERRA by giving its password (the admin one; the read-only or the guest one is accepted too). The relay then logs in to it over the mesh, through this gateway or any other in range, to read its status. Before sharing, the bridge must tell the host that any SIERRA gateway in range may be used to log in to the repeater.
 
 | Method & path | Does |
 |---|---|
@@ -407,7 +451,7 @@ A host shares a MeshCore repeater with SIERRA by giving its password (preferably
 | `GET gateway/repeaters` | The repeaters this gateway shared (never the password) |
 | `DELETE gateway/repeaters/<pubkey>` | Stop sharing one this gateway shared; the password is deleted |
 
-`access` is `guest` or `admin`: what the password logged in as. The node's contacts are left as they were: a repeater added as a contact for the check is removed after.
+`access` is `guest`, `read_only` or `admin`: what the password logged in as (the repeater's ACL role: 0 guest, 1 read-only or 2 read-write, 3 admin). `read_only` is the repeater's `ro.password` (firmware 1.19); with it or `admin` the relay can subscribe to the repeater's telemetry pushes, which a guest can't. The node's contacts are left as they were: a repeater added as a contact for the check is removed after.
 
 ### `POST gateway/leave`
 
@@ -508,4 +552,4 @@ MESHCORE_RELAY_TOKEN=smc_…
 
 ## Design constraint
 
-Keep the protocol small enough for a future embedded bridge (ESP32-class): JSON control messages are tiny and infrequent, binary frames are passed through unchanged apart from the stateless node command policy, and nothing requires the bridge to keep companion-protocol state beyond the identity check.
+Keep the protocol small enough for a future embedded bridge (ESP32-class): JSON control messages are tiny and infrequent, binary frames are passed through unchanged apart from the stateless node command policy, and nothing requires the bridge to keep companion-protocol state beyond the identity check. Listening is optional for that reason: a bridge that can't buffer `heard` records doesn't offer it.

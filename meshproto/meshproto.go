@@ -108,6 +108,8 @@ const (
 	TypeRenew           = "renew"
 	TypeGatewayStatus   = "gateway_status"
 	TypeLog             = "log"
+	TypeHeard           = "heard"
+	TypeHeardAck        = "heard_ack"
 )
 
 // Envelope is the part every control message shares. Decode into it to route
@@ -161,6 +163,10 @@ type Hello struct {
 	Agent    Agent  `json:"agent"`
 	Link     Link   `json:"link"`
 	Node     Node   `json:"node"`
+	// Listen names what this bridge can pass along while no client is
+	// attached (ListenHeard, ListenPushes). The relay answers with the ones it
+	// wants in welcome.listen.
+	Listen []string `json:"listen,omitempty"`
 }
 
 // Welcome is the relay's reply to hello. The bridge sends no binary messages
@@ -170,6 +176,9 @@ type Welcome struct {
 	Session       string `json:"session"`
 	PingIntervalS int    `json:"ping_interval_s"`
 	ServerTime    string `json:"server_time"`
+	// Listen is what the relay wants of hello.listen. The bridge does only
+	// what both messages name.
+	Listen []string `json:"listen,omitempty"`
 }
 
 // NodeStatus reports a node change (bridge → relay). Node's fields are

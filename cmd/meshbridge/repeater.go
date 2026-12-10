@@ -42,10 +42,29 @@ const repeaterWarning = `Before you share it:
     the repeater's status.
   • Any SIERRA gateway in range of the repeater may be used to log in to
     it, not just yours.
-  • Use the repeater's guest password if it has one: a guest can only read
-    status. An admin password works too, but gives full control.
+  • SIERRA asks for the repeater's admin password. It gives full control
+    of the repeater; today SIERRA only reads it, and the repeater tells
+    SIERRA when its battery or temperature changes (firmware 1.19), so
+    SIERRA asks it less often.
+  • A read-only password (firmware 1.19: set ro.password …) works the
+    same for reading and can't change anything on the repeater. A guest
+    password works too: SIERRA then asks for the status on a schedule.
   • You can stop sharing it at any time with: meshbridge repeater remove
 `
+
+// accessAdvice is what to tell whoever shared a repeater about the password
+// they used.
+func accessAdvice(access string) string {
+	switch access {
+	case "read_only":
+		return "\nThat was a read-only password: SIERRA reads the repeater and can't change anything on it.\n"
+	case "guest":
+		return "\nThat was a guest password: SIERRA will ask the repeater for its status on a schedule.\n" +
+			"On firmware 1.19 a read-only password (set ro.password …) lets the repeater report\n" +
+			"changes by itself instead, which uses less airtime.\n"
+	}
+	return ""
+}
 
 func cmdRepeater(args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
@@ -136,7 +155,7 @@ func runRepeater(ctx context.Context, c *admin.Client, sub string, pos []string,
 				return nil
 			}
 		}
-		pw, err := readPassword(in, "Repeater password (guest if it has one; Enter for none): ")
+		pw, err := readPassword(in, "Repeater password (admin; read-only or guest also work; Enter for none): ")
 		if err != nil {
 			return err
 		}
@@ -150,10 +169,7 @@ func runRepeater(ctx context.Context, c *admin.Client, sub string, pos []string,
 			fmt.Printf("; battery %.2f V", float64(*st.BatteryMilliVolts)/1000)
 		}
 		fmt.Println(".")
-		if res.Check.Access == "admin" {
-			fmt.Println("\nThat was the admin password. SIERRA only reads status, so a guest password is")
-			fmt.Println("enough: set one on the repeater (set guest.password …), then run this again with it.")
-		}
+		fmt.Print(accessAdvice(res.Check.Access))
 		return nil
 	}
 	return fmt.Errorf("unknown repeater command %q\n\n%s", sub, repeaterUsage)

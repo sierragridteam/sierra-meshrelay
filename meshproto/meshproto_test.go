@@ -27,6 +27,8 @@ var messageTypes = map[string]any{
 	TypeRenew:           Renew{},
 	TypeGatewayStatus:   GatewayStatus{},
 	TypeLog:             LogMsg{},
+	TypeHeard:           HeardMsg{},
+	TypeHeardAck:        HeardAck{},
 }
 
 var jsonBlock = regexp.MustCompile("(?s)```json\n(.*?)```")

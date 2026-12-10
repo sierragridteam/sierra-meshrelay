@@ -74,6 +74,9 @@ func Listen(addr string, opts Options) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	if opts.Mesh != nil {
+		opts.Mesh.SetName(opts.Name)
+	}
 	n := &Node{opts: opts, ln: ln, closed: make(chan struct{})}
 	go n.acceptLoop()
 	return n, nil

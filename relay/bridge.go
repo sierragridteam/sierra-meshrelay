@@ -18,6 +18,8 @@ type bridgeSession struct {
 	conn    *conn
 	limiter *rateLimiter
 	logs    logBudget
+	// What the bridge offered and the relay asked for (welcome.listen).
+	pushes, heard bool
 }
 
 var upgrader = websocket.Upgrader{
@@ -187,6 +189,8 @@ func (r *Relay) bridgeControl(s *bridgeSession, data []byte) {
 		r.audit("stats", func(st Storage) error { return st.RecordStats(s.gateway, m.Stats, now) })
 	case "log":
 		r.bridgeLog(s, data)
+	case "heard":
+		r.bridgeHeard(s, data)
 	case "error":
 		var m errorMsg
 		if json.Unmarshal(data, &m) == nil {
@@ -272,8 +276,9 @@ func (r *Relay) attachBridge(s *bridgeSession, h *helloMsg, pinned, mismatch str
 	g.connectedAt, g.lastSeen = now, now
 	g.pinned, g.mismatch = pinned, mismatch
 	r.m.bridgeSessions.Add(1)
+	listen := r.listenFor(s, h)
 	s.conn.sendJSON(welcomeMsg{Type: "welcome", Session: s.id,
-		PingIntervalS: int(r.cfg.PingInterval / time.Second), ServerTime: rfc3339(now)})
+		PingIntervalS: int(r.cfg.PingInterval / time.Second), ServerTime: rfc3339(now), Listen: listen})
 	if old != nil {
 		old.conn.close(CloseReplaced, "replaced by a newer session")
 	}

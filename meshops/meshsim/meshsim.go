@@ -11,6 +11,8 @@ import (
 	"encoding/hex"
 	"sync"
 	"time"
+
+	"github.com/sierragridteam/sierra-meshrelay/meshproto"
 )
 
 // Repeater is a repeater in the fake node's radio range.
@@ -19,6 +21,18 @@ type Repeater struct {
 	Name          string
 	AdminPassword string
 	GuestPassword string
+	// ROPassword is the read-only password (firmware 1.19 "ro.password");
+	// "" means none is set, as on a repeater out of the box.
+	ROPassword string
+	// NoSubscribe makes it firmware before 1.19: a subscribe request gets no
+	// answer.
+	NoSubscribe bool
+	// Sensors is more Cayenne LPP its telemetry carries after its own
+	// voltage and temperature (a board with current or environment sensors).
+	Sensors []byte
+	// Region is its default region. Without one it refuses a subscription
+	// (no scope to push in).
+	Region string
 	// Unreachable repeaters never answer over the mesh.
 	Unreachable bool
 	BatteryMV   uint16
@@ -37,6 +51,20 @@ type Node struct {
 	clock     time.Duration     // offset from the real clock
 	lastSent  uint32            // last request timestamp (getCurrentTimeUnique)
 	lastLogin map[string]uint32 // per repeater: the newest login timestamp it accepted
+	roles     map[string]byte   // per repeater: the role this node is logged in with
+	subs      map[string]*sub   // per repeater: this node's telemetry subscription
+	// pendingStatus is the repeater the companion awaits a status reply
+	// from. Like the firmware it matches by sender alone, so a push from
+	// that repeater is taken for the reply.
+	pendingStatus string
+	reqTag        uint32
+	out           func([]byte)  // where frames the node sends on its own go
+	name          string        // the node's own name, put in front of channel messages
+	lose, mute    map[byte]int  // commands to drop, or to act on without answering
+	refuse        map[byte]byte // commands to refuse once, with this error code
+	got           [][]byte      // the channel commands received (3, 32), as sent
+	channels      []channel     // channel slots; an empty one has no name and a zero key
+	sent          [][]byte      // packets the node transmitted for channel messages
 
 	// MaxContacts is the contacts table size (default 100).
 	MaxContacts int
@@ -44,6 +72,109 @@ type Node struct {
 	MeshDelay time.Duration
 
 	Logins, StatusReqs, TelemetryReqs int
+	Subscribes, Pushes                int
+}
+
+// channel is one channel slot.
+type channel struct {
+	name string
+	key  [meshproto.ChannelKeySize]byte
+}
+
+// defaultChannelSlots is how many channel slots New gives a node. Builds
+// have 1, 8 or 40.
+const defaultChannelSlots = 8
+
+// SetName sets the node's own name, which it puts in front of the channel
+// messages it sends (default "Node").
+func (n *Node) SetName(name string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.name = name
+}
+
+// Lose makes the node ignore the next n commands of this code: nothing
+// happens and nothing is answered (the frame never arrived).
+func (n *Node) Lose(cmd byte, times int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.lose == nil {
+		n.lose = map[byte]int{}
+	}
+	n.lose[cmd] = times
+}
+
+// Mute makes the node act on the next n commands of this code without
+// answering (the answer never arrived).
+func (n *Node) Mute(cmd byte, times int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.mute == nil {
+		n.mute = map[byte]int{}
+	}
+	n.mute[cmd] = times
+}
+
+// Refuse makes the node answer the next command of this code with an error
+// frame carrying code, without acting on it.
+func (n *Node) Refuse(cmd, code byte) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.refuse == nil {
+		n.refuse = map[byte]byte{}
+	}
+	n.refuse[cmd] = code
+}
+
+// ChannelCommands returns the channel commands the node has received
+// (send a message, set a slot), byte for byte, in order.
+func (n *Node) ChannelCommands() [][]byte {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([][]byte(nil), n.got...)
+}
+
+// SetChannelSlots gives the node this many channel slots, keeping what the
+// first ones hold.
+func (n *Node) SetChannelSlots(slots int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	next := make([]channel, slots)
+	copy(next, n.channels)
+	n.channels = next
+}
+
+// PutChannel writes a channel slot, as the host's own app would.
+func (n *Node) PutChannel(idx int, name string, key [meshproto.ChannelKeySize]byte) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.channels[idx] = channel{name: name, key: key}
+}
+
+// ChannelAt returns what a slot holds.
+func (n *Node) ChannelAt(idx int) (name string, key [meshproto.ChannelKeySize]byte) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.channels[idx].name, n.channels[idx].key
+}
+
+// Sent returns the packets the node has transmitted for channel messages,
+// each as another radio in range receives it (meshproto.FloodPacket).
+func (n *Node) Sent() [][]byte {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([][]byte(nil), n.sent...)
+}
+
+// sub is a telemetry subscription held by a repeater for this node.
+type sub struct {
+	tag     [4]byte
+	expires time.Time
+	voltage uint16 // thresholds in LPP units (0.01 V, 0.1 °C); 0: not watched
+	temp    uint16
+	lastV   uint16 // what the last push carried
+	lastT   int16
+	pushed  bool // false until the first push
 }
 
 type contact struct {
@@ -58,8 +189,10 @@ type contact struct {
 // New returns a node that has heard the given repeaters' adverts (they are in
 // its contacts) and can reach them.
 func New(heard ...*Repeater) *Node {
-	n := &Node{repeaters: map[string]*Repeater{}, lastLogin: map[string]uint32{}, MaxContacts: 100,
-		MeshDelay: 20 * time.Millisecond}
+	n := &Node{repeaters: map[string]*Repeater{}, lastLogin: map[string]uint32{}, roles: map[string]byte{},
+		subs: map[string]*sub{}, MaxContacts: 100,
+		MeshDelay: 20 * time.Millisecond, name: "Node", channels: make([]channel, defaultChannelSlots)}
+	n.channels[0] = channel{name: "Public", key: meshproto.PublicChannelKey}
 	for _, r := range heard {
 		n.AddInRange(r)
 		pk, _ := hex.DecodeString(r.Pubkey)
@@ -102,6 +235,81 @@ func (n *Node) Update(pubkey string, fn func(*Repeater)) {
 	if r := n.repeaters[pubkey]; r != nil {
 		fn(r)
 	}
+}
+
+// Restart restarts a repeater: it forgets who was logged in with a shared
+// password and every subscription, as the firmware keeps both in memory. A
+// node that logged in with the admin password is saved, and stays admin.
+func (n *Node) Restart(pubkey string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.roles[pubkey] != 3 {
+		delete(n.roles, pubkey)
+	}
+	delete(n.subs, pubkey)
+}
+
+// Counts returns Logins, StatusReqs and Subscribes, safely while the node
+// is serving.
+func (n *Node) Counts() (logins, statusReqs, subscribes int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.Logins, n.StatusReqs, n.Subscribes
+}
+
+// Subscribed reports whether a repeater holds a live subscription for this
+// node, and its tag.
+func (n *Node) Subscribed(pubkey string) ([4]byte, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	s := n.subs[pubkey]
+	if s == nil || !time.Now().Add(n.clock).Before(s.expires) {
+		return [4]byte{}, false
+	}
+	return s.tag, true
+}
+
+// Tick is a repeater's once-a-minute look at its sensors: each one with a
+// live subscription whose watched value moved past its threshold since its
+// last push sends one (the first look after a first subscribe always does:
+// there is no last push to compare with). The node hands it on as
+// PUSH_CODE_BINARY_RESPONSE or, while it awaits a status reply from that
+// repeater, as that reply; a node that doesn't have the repeater as a
+// contact can't read it and hands on nothing. It returns how many were sent.
+func (n *Node) Tick() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	sent := 0
+	for pk, s := range n.subs {
+		r := n.repeaters[pk]
+		if r == nil || r.Unreachable || n.out == nil || !time.Now().Add(n.clock).Before(s.expires) {
+			continue
+		}
+		v, t := r.lppValues()
+		moved := func(a, b int, min uint16) bool { return min > 0 && max(a-b, b-a) > int(min) }
+		if s.pushed && !moved(int(v), int(s.lastV), s.voltage) && !moved(int(t), int(s.lastT), s.temp) {
+			continue
+		}
+		s.lastV, s.lastT, s.pushed = v, t, true
+		n.Pushes++
+		sent++
+		if n.find(pk) < 0 {
+			continue // sent, and not readable by this node
+		}
+		body := binary.LittleEndian.AppendUint32(nil, n.now())
+		body = append(body, r.lpp()...)
+		var f []byte
+		if n.pendingStatus == pk {
+			n.pendingStatus = ""
+			raw, _ := hex.DecodeString(pk)
+			f = append(append([]byte{0x87, 0}, raw[:6]...), body...)
+		} else {
+			f = append(append([]byte{0x8C, 0}, s.tag[:]...), body...)
+		}
+		out := n.out
+		time.AfterFunc(n.MeshDelay, func() { out(f) })
+	}
+	return sent
 }
 
 // SetUnreachable makes a repeater in range stop (or start) answering.
@@ -161,8 +369,79 @@ func (n *Node) Handle(f []byte, reply func([]byte)) bool {
 		}
 		return hex.EncodeToString(f[off : off+32]), true
 	}
+	if n.lose[f[0]] > 0 {
+		n.lose[f[0]]--
+		return true
+	}
+	n.out = reply
+	if code, ok := n.refuse[f[0]]; ok {
+		delete(n.refuse, f[0])
+		reply([]byte{1, code})
+		return true
+	}
+	if n.mute[f[0]] > 0 {
+		n.mute[f[0]]--
+		reply = func([]byte) {}
+	}
+	if f[0] == 3 || f[0] == 32 {
+		n.got = append(n.got, append([]byte(nil), f...))
+	}
 	errFrame := func(code byte) { reply([]byte{1, code}) }
 	switch f[0] {
+	case 3: // SEND_CHANNEL_TXT_MSG: txt_type, channel_idx, timestamp, text
+		if len(f) < 7 {
+			return false
+		}
+		if f[1] != 0 {
+			errFrame(1) // not plain text
+			break
+		}
+		if int(f[2]) >= len(n.channels) {
+			errFrame(2)
+			break
+		}
+		// BaseChatMesh::sendGroupMessage: "<name>: <text>", cut to MAX_TEXT_LEN.
+		text := string(f[7:])
+		if over := len(n.name) + 2 + len(text) - meshproto.MaxGroupText; over > 0 {
+			text = text[:len(text)-over]
+		}
+		payload, err := meshproto.GroupTextPayload(n.channels[f[2]].key, binary.LittleEndian.Uint32(f[3:7]), n.name, text)
+		if err != nil {
+			errFrame(2)
+			break
+		}
+		n.sent = append(n.sent, meshproto.FloodPacket(meshproto.PayloadGroupText, payload))
+		reply([]byte{0})
+	case 31: // GET_CHANNEL
+		if len(f) < 2 {
+			return false
+		}
+		if int(f[1]) >= len(n.channels) {
+			errFrame(2)
+			break
+		}
+		c := n.channels[f[1]]
+		out := make([]byte, 2+32+meshproto.ChannelKeySize)
+		out[0], out[1] = 18, f[1]
+		copy(out[2:2+31], c.name)
+		copy(out[2+32:], c.key[:])
+		reply(out)
+	case 32: // SET_CHANNEL: idx, name[32], secret[16]
+		if len(f) >= 2+32+32 {
+			errFrame(1) // 256-bit keys aren't supported
+			break
+		}
+		if len(f) < 2+32+meshproto.ChannelKeySize {
+			return false
+		}
+		if int(f[1]) >= len(n.channels) {
+			errFrame(2)
+			break
+		}
+		c := channel{name: cstr(f[2 : 2+32])}
+		copy(c.key[:], f[2+32:])
+		n.channels[f[1]] = c
+		reply([]byte{0})
 	case 4: // GET_CONTACTS
 		reply(binary.LittleEndian.AppendUint32([]byte{2}, uint32(len(n.contacts))))
 		for _, c := range n.contacts {
@@ -262,9 +541,19 @@ func (n *Node) Handle(f []byte, reply func([]byte)) bool {
 			case ts <= n.lastLogin[pk]: // the repeater's replay protection: no answer
 				return true
 			case pw == r.AdminPassword && pw != "":
-				push = append(append([]byte{0x85, 1}, prefix...), 0, 0, 0, 0, 3, 1)
+				push = append(append([]byte{0x85, 1}, prefix...), 0, 0, 0, 0, 3, 2)
+				n.roles[pk] = 3
+			case (pw == r.ROPassword && pw != "" && !r.NoSubscribe || pw == r.GuestPassword) && n.roles[pk] == 3:
+				// A node saved as admin stays admin whatever shared
+				// password it uses later (handleLoginReq: "shared passwords
+				// don't change saved entries").
+				push = append(append([]byte{0x85, 1}, prefix...), 0, 0, 0, 0, 3, 2)
+			case pw == r.ROPassword && pw != "" && !r.NoSubscribe:
+				push = append(append([]byte{0x85, 0}, prefix...), 0, 0, 0, 0, 1, 2)
+				n.roles[pk] = 1
 			case pw == r.GuestPassword:
-				push = append(append([]byte{0x85, 0}, prefix...), 0, 0, 0, 0, 1, 1)
+				push = append(append([]byte{0x85, 0}, prefix...), 0, 0, 0, 0, 0, 2)
+				n.roles[pk] = 0
 			default:
 				push = append([]byte{0x86, 0}, prefix...)
 			}
@@ -274,16 +563,90 @@ func (n *Node) Handle(f []byte, reply func([]byte)) bool {
 		case 27:
 			n.StatusReqs++
 			push = append(append([]byte{0x87, 0}, prefix...), r.stats()...)
+			n.pendingStatus = pk
+			delay := n.MeshDelay
+			time.AfterFunc(delay, func() {
+				n.mu.Lock()
+				waiting := n.pendingStatus == pk
+				if waiting {
+					n.pendingStatus = ""
+				}
+				n.mu.Unlock()
+				if waiting { // else a push was taken for it, and this one is nobody's
+					reply(push)
+				}
+			})
+			return true
 		case 39:
 			n.TelemetryReqs++
 			push = append(append([]byte{0x8B, 0}, prefix...), r.lpp()...)
 		}
 		delay := n.MeshDelay
 		time.AfterFunc(delay, func() { reply(push) })
+	case 50: // SEND_BINARY_REQ: pubkey, then the request
+		pk, ok := pkAt(1)
+		ci := n.find(pk)
+		if !ok || ci < 0 || len(f) < 34 {
+			errFrame(2)
+			return true
+		}
+		flood := n.contacts[ci].path == 0xFF
+		n.reqTag++
+		tag := binary.LittleEndian.AppendUint32(nil, n.reqTag)
+		reply(binary.LittleEndian.AppendUint32(append([]byte{6, b2u(flood)}, tag...), 500))
+		r := n.repeaters[pk]
+		if r == nil || r.Unreachable || n.contacts[ci].stale {
+			return true
+		}
+		if flood {
+			n.contacts[ci].path = 1
+		}
+		req := f[33:]
+		role, in := n.roles[pk]
+		if r.NoSubscribe || !in || role < 1 {
+			return true // unknown to old firmware, and not for a guest: no answer
+		}
+		var resp []byte
+		switch req[0] {
+		case 8: // SUBSCRIBE: tag(4), secs(2), reserved, thresholds length, thresholds
+			n.Subscribes++
+			resp = make([]byte, 4) // no lifetime: refused
+			if len(req) >= 9 && r.Region != "" && int(req[8]) >= 3 && int(req[8]) <= 14 && len(req) >= 9+int(req[8]) {
+				secs := min(binary.LittleEndian.Uint16(req[5:]), 3600)
+				s := &sub{expires: time.Now().Add(n.clock).Add(time.Duration(secs) * time.Second)}
+				copy(s.tag[:], req[1:5])
+				for d := req[9 : 9+int(req[8])]; len(d) >= 4; d = d[4:] {
+					switch {
+					case d[0] == 1 && d[1] == 116:
+						s.voltage = binary.BigEndian.Uint16(d[2:])
+					case d[0] == 1 && d[1] == 103:
+						s.temp = binary.BigEndian.Uint16(d[2:])
+					}
+				}
+				if old := n.subs[pk]; old != nil { // a renewal keeps what was last pushed
+					s.lastV, s.lastT, s.pushed = old.lastV, old.lastT, old.pushed
+				}
+				n.subs[pk] = s
+				resp = append(binary.LittleEndian.AppendUint16(nil, secs), 0, 0)
+				resp = append(resp, r.Region...)
+			}
+		case 9: // UNSUBSCRIBE
+			delete(n.subs, pk)
+			resp = make([]byte, 8)
+		default:
+			return true
+		}
+		push := append(append([]byte{0x8C, 0}, tag...), resp...)
+		time.AfterFunc(n.MeshDelay, func() { reply(push) })
 	default:
 		return false
 	}
 	return true
+}
+
+// lppValues is the repeater's voltage (0.01 V) and temperature (0.1 °C).
+func (r *Repeater) lppValues() (uint16, int16) {
+	return uint16(float64(r.BatteryMV) / 10), int16(r.TempC * 10)
 }
 
 func (r *Repeater) stats() []byte {
@@ -301,9 +664,9 @@ func (r *Repeater) stats() []byte {
 }
 
 func (r *Repeater) lpp() []byte {
-	v := uint16(float64(r.BatteryMV) / 10)
-	t := uint16(int16(r.TempC * 10))
-	return []byte{1, 116, byte(v >> 8), byte(v), 1, 103, byte(t >> 8), byte(t)}
+	v, ti := r.lppValues()
+	t := uint16(ti)
+	return append([]byte{1, 116, byte(v >> 8), byte(v), 1, 103, byte(t >> 8), byte(t)}, r.Sensors...)
 }
 
 func contactFrame(c contact) []byte {

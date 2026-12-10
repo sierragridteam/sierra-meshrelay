@@ -75,6 +75,8 @@ After restarting the node, `sudo meshbridge reconnect` looks for it now instead 
 
 The bridge sends its recent log lines (never message content, and with secrets redacted) to the relay, where SIERRA admins can read them to help if something goes wrong. To turn that off, set `send_logs = false` under `[host]` in the config and restart the service.
 
+When SIERRA asks for it, the bridge also reports which packets the node's radio hears: for each one an identifier, its type, how many hops it took, the path, and the signal strength. SIERRA uses this to measure how well messages get through the mesh. The bridge reduces each packet to that record on this computer, so no message content leaves it, and for a direct message neither who sent it nor who it is for. `meshbridge status` says when this is on. To turn it off, set `share_heard = false` under `[host]` in the config and restart the service.
+
 ## Pausing
 
 ```sh
@@ -93,7 +95,7 @@ sudo meshbridge repeater list
 sudo meshbridge repeater remove "Ridge RPT"
 ```
 
-SIERRA then logs in to the repeater over the mesh to read its status (battery, airtime, packet counts) for the Grid. Any SIERRA gateway in range may be used, not only yours. Give the guest password if the repeater has one: a guest can only read status. The relay checks the password by logging in before it stores it (encrypted). Removing a repeater deletes its password from SIERRA.
+SIERRA then logs in to the repeater over the mesh to read its status (battery, airtime, packet counts) for the Grid. Any SIERRA gateway in range may be used, not only yours. SIERRA asks for the admin password; a read-only or guest password is accepted too, and can only read status. The relay checks the password by logging in before it stores it (encrypted). Removing a repeater deletes its password from SIERRA.
 
 ## When the node's address changes
 

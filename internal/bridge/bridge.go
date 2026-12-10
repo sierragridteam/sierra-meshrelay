@@ -42,6 +42,9 @@ type Options struct {
 	StatsInterval   time.Duration // stats message interval (default 60s)
 	HelloTimeout    time.Duration // wait for welcome (default 10s)
 	OutQueue        int           // node→relay frame buffer (default 64)
+	HeardInterval   time.Duration // how often heard records are sent (default 5s)
+	HeardQuiet      time.Duration // a heard message is sent this often with nothing heard (default 60s)
+	HeardAckTimeout time.Duration // wait for the relay to acknowledge a heard message (default 45s)
 	Backoff         *Backoff      // relay reconnect policy (default DefaultBackoff)
 
 	// State persists what must survive a restart (a pause "until resumed").
@@ -69,6 +72,9 @@ func (o *Options) defaults() {
 	def(&o.MismatchRetry, 30*time.Second)
 	def(&o.StatsInterval, time.Minute)
 	def(&o.HelloTimeout, 10*time.Second)
+	def(&o.HeardInterval, 5*time.Second)
+	def(&o.HeardQuiet, time.Minute)
+	def(&o.HeardAckTimeout, 45*time.Second)
 	if o.OutQueue == 0 {
 		o.OutQueue = 64
 	}
@@ -121,6 +127,9 @@ type Bridge struct {
 	droppedToNode   atomic.Int64
 	refusedFrames   atomic.Int64  // nodepolicy, either direction
 	diagSent        atomic.Uint64 // last log seq the relay has
+	idlePushes      atomic.Int64  // pushes forwarded with no client attached
+
+	heard heardBuffer
 }
 
 // New creates a Bridge.
@@ -136,14 +145,16 @@ func New(opts Options) *Bridge {
 		relink:      make(chan struct{}, 1),
 		pause:       pauseState{changed: make(chan struct{})},
 		relayClass:  ClassRetry,
+		started:     time.Now(),
 	}
+	b.heard.steady, b.heard.wall, b.heard.boot = b.steady, time.Now, newBoot()
 	b.loadState()
 	return b
 }
 
 // Run runs both links until ctx ends.
 func (b *Bridge) Run(ctx context.Context) error {
-	b.started = time.Now()
+	go b.heardClock(ctx)
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() { defer wg.Done(); b.runNode(ctx) }()
@@ -174,6 +185,13 @@ type Status struct {
 	// RefusedFrames counts frames nodepolicy stopped, either way. They are
 	// not in FramesToNode, FramesFromNode or the Dropped counts.
 	RefusedFrames int64
+	// Listening (heard.go). ForwardsPushes and SharesHeard say what the relay
+	// asked for and this bridge does; IdlePushes counts pushes forwarded with
+	// no client attached, HeardSent the heard records the relay took and
+	// HeardBuffered those waiting for it.
+	ForwardsPushes, SharesHeard bool
+	IdlePushes, HeardSent       int64
+	HeardBuffered               int
 
 	Paused     bool
 	PauseUntil time.Time // zero while paused: until resumed
@@ -201,6 +219,7 @@ func (b *Bridge) Status() Status {
 		DroppedFromNode: b.droppedFromNode.Load(),
 		DroppedToNode:   b.droppedToNode.Load(),
 		RefusedFrames:   b.refusedFrames.Load(),
+		IdlePushes:      b.idlePushes.Load(),
 		Paused:          b.pause.paused,
 		PauseUntil:      b.pause.until,
 		RelayClass:      b.relayClass,
@@ -211,7 +230,9 @@ func (b *Bridge) Status() Status {
 	}
 	if b.session != nil {
 		st.Attached = b.session.isAttached()
+		st.ForwardsPushes = b.session.pushes
 	}
+	st.SharesHeard, st.HeardBuffered, st.HeardSent = b.heard.counts()
 	return st
 }
 

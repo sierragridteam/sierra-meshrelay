@@ -110,6 +110,7 @@ What to do with a node belongs to the service that uses it. The relay provides t
 - leases with priorities,
 - companion operations over a lease (`meshops`),
 - a check of a shared repeater (`CheckRepeater`),
+- a message sent on a hashtag channel whose packet it can name (`SendChannelCheck`), to learn which radios it reached; the channel is on the node only for that send,
 - records of every check.
 
 For the Grid, the telemetry poller lives in [sierragridteam/sierra-data](https://github.com/sierragridteam/sierra-data) (`internal/relaytelemetry`). It decides:
@@ -252,7 +253,7 @@ Run these on the bridge's computer (with sudo, or as an administrator on Windows
 SIERRA logs in to a shared repeater over the mesh to read its status (battery, airtime, packet counts) for the Grid:
 - Any SIERRA gateway in range may be used, not only the one that shared it.
 - The relay checks the password by logging in before it stores it, encrypted.
-- A guest password is enough, and it can only read status.
+- SIERRA asks for the admin password. A read-only or guest password is accepted too, and can only read status.
 - Removing a repeater deletes its password.
 
 ### Using a remote gateway (client mode)

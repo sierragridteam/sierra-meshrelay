@@ -191,15 +191,18 @@ const oneTimeNote = "this token is shown once; the relay keeps only its hash"
 
 // GatewayStatus is one gateway in GET /gateways.
 type GatewayStatus struct {
-	Name           string        `json:"name"`
-	Notes          string        `json:"notes,omitempty"`
-	Online         bool          `json:"online"`
-	Session        string        `json:"session,omitempty"`
-	ConnectedAt    *time.Time    `json:"connected_at,omitempty"`
-	LastSeen       *time.Time    `json:"last_seen,omitempty"`
-	Agent          *Agent        `json:"agent,omitempty"`
-	Link           *Link         `json:"link,omitempty"`
-	Node           *NodeInfo     `json:"node,omitempty"`
+	Name        string     `json:"name"`
+	Notes       string     `json:"notes,omitempty"`
+	Online      bool       `json:"online"`
+	Session     string     `json:"session,omitempty"`
+	ConnectedAt *time.Time `json:"connected_at,omitempty"`
+	LastSeen    *time.Time `json:"last_seen,omitempty"`
+	Agent       *Agent     `json:"agent,omitempty"`
+	Link        *Link      `json:"link,omitempty"`
+	Node        *NodeInfo  `json:"node,omitempty"`
+	// Listening is what this session passes along with no lease held
+	// (welcome.listen): "heard", "pushes".
+	Listening      []string      `json:"listening,omitempty"`
 	PubkeyStatus   string        `json:"pubkey_status"` // unpinned | pinned | mismatch
 	PinnedPubkey   string        `json:"pinned_pubkey,omitempty"`
 	MismatchPubkey string        `json:"mismatch_pubkey,omitempty"`
@@ -253,6 +256,12 @@ func (r *Relay) status(rec *GatewayRecord) GatewayStatus {
 			st.ConnectedAt = timePtr(g.connectedAt)
 			n := g.node
 			st.Node = &n
+			if g.bridge.heard {
+				st.Listening = append(st.Listening, ListenHeard)
+			}
+			if g.bridge.pushes {
+				st.Listening = append(st.Listening, ListenPushes)
+			}
 			if g.hello != nil {
 				a, l := g.hello.Agent, g.hello.Link
 				st.Agent, st.Link = &a, &l

@@ -53,6 +53,11 @@ type Host struct {
 	// AutoUpdate installs signed bridge updates SIERRA offers, when nobody
 	// is using the node (installed service only).
 	AutoUpdate bool `toml:"auto_update"`
+	// ShareHeard tells the relay which packets the node's radio hears, when
+	// SIERRA asks: each packet's identifier, type, hop count, path and
+	// signal, never its content, and never who a direct message is from or
+	// to. SIERRA uses it to measure how well messages get through.
+	ShareHeard bool `toml:"share_heard"`
 }
 
 // Log configures logging.
@@ -69,7 +74,7 @@ func Default() Config {
 	return Config{
 		Relay: DefaultRelay,
 		Node:  Node{Link: LinkAuto, Baud: 115200, TCPPort: 5000},
-		Host:  Host{KeepAwake: true, SendLogs: true, AutoUpdate: true},
+		Host:  Host{KeepAwake: true, SendLogs: true, AutoUpdate: true, ShareHeard: true},
 		Log:   Log{Level: "info"},
 	}
 }

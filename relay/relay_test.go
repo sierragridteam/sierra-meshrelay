@@ -1114,3 +1114,29 @@ func TestNodePolicyAppliesToInProcessHolders(t *testing.T) {
 		}
 	}
 }
+
+// GatewayUsable says whether a gateway's node can be used, and asks nothing
+// of the bridge. A lease without a holder is refused, not granted and left.
+func TestGatewayUsable(t *testing.T) {
+	h := newHarness(t, Config{})
+	assert.False(t, h.relay.GatewayUsable("nobody"))
+	tok := h.createGateway("gw-a")
+	assert.False(t, h.relay.GatewayUsable("gw-a"), "no bridge yet")
+	b := h.bridge("gw-a", tok, pubkeyA)
+	assert.True(t, h.relay.GatewayUsable("gw-a"))
+
+	_, err := h.relay.Acquire(LeaseRequest{Gateway: "gw-a", Client: "poller", Role: RoleAgent, Priority: PriorityBackground})
+	require.Error(t, err)
+	assert.True(t, h.relay.GatewayUsable("gw-a"), "nothing was left held")
+
+	holder := newChanHolder()
+	l, err := h.relay.Acquire(LeaseRequest{Gateway: "gw-a", Client: "poller", Role: RoleAgent,
+		Priority: PriorityBackground, Holder: holder})
+	require.NoError(t, err)
+	assert.Equal(t, "attach", b.expect("attach")["type"], "the first thing the bridge heard: the checks before sent it nothing")
+	assert.True(t, h.relay.GatewayUsable("gw-a"), "in use is usable")
+	h.relay.Release(l)
+
+	require.NoError(t, b.ws.WriteJSON(map[string]any{"type": "node_status", "state": "disconnected"}))
+	eventually(t, 2*time.Second, func() bool { return !h.relay.GatewayUsable("gw-a") }, "a node that went away still usable")
+}
