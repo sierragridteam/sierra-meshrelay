@@ -5,6 +5,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -202,7 +203,12 @@ type GatewayStatus struct {
 	Node        *NodeInfo  `json:"node,omitempty"`
 	// Listening is what this session passes along with no lease held
 	// (welcome.listen): "heard", "pushes".
-	Listening      []string      `json:"listening,omitempty"`
+	Listening []string `json:"listening,omitempty"`
+	// SharesMessages says the bridge's host lets it report public channels'
+	// messages (hello.listen has "messages"), and HeardChannels names the
+	// channels this session was asked for (welcome.heard_channels).
+	SharesMessages bool          `json:"shares_messages,omitempty"`
+	HeardChannels  []string      `json:"heard_channels,omitempty"`
 	PubkeyStatus   string        `json:"pubkey_status"` // unpinned | pinned | mismatch
 	PinnedPubkey   string        `json:"pinned_pubkey,omitempty"`
 	MismatchPubkey string        `json:"mismatch_pubkey,omitempty"`
@@ -262,6 +268,8 @@ func (r *Relay) status(rec *GatewayRecord) GatewayStatus {
 			if g.bridge.pushes {
 				st.Listening = append(st.Listening, ListenPushes)
 			}
+			st.HeardChannels = g.bridge.channels
+			st.SharesMessages = g.hello != nil && slices.Contains(g.hello.Listen, listenMessages)
 			if g.hello != nil {
 				a, l := g.hello.Agent, g.hello.Link
 				st.Agent, st.Link = &a, &l

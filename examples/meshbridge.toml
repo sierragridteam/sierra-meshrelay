@@ -12,5 +12,10 @@ expected_pubkey = ""         # 64 hex chars; empty = report whatever node answer
 tcp_host = "192.168.1.50"    # optional hint; the bridge rescans the LAN if the node moves
 tcp_port = 5000
 
+[host]
+share_heard = true           # report which packets the radio hears (how they travelled, which node an advert announces) when SIERRA asks
+share_messages = true        # with it, the text and sender name of messages on the public channels SIERRA names
+                             # (Public and hashtag channels); never private channels or direct messages
+
 [log]
 level = "info"               # debug | info | warn | error

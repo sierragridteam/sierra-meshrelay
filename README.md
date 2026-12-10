@@ -134,6 +134,7 @@ The mitigation is redundancy, not storage. A shared repeater is a property of SI
   - a person (or agent) preempts a background poller;
   - a poller that finds a gateway busy moves on.
 - **The host stays in control.** `meshbridge pause` ends the current lease and frees the node for the host's own MeshCore app.
+- **What a bridge reports on its own is narrow.** A bridge that SIERRA asks reports how each packet its radio hears travelled, which node an advert announces, and the text and sender name of messages on the public channels SIERRA names (`Public` and hashtag channels, which anyone with a radio can read). It reads those on the host's machine. Private channels' and direct messages' content never leaves it this way, and the host can turn off the messages (`share_messages`) or the whole report (`share_heard`). See "Listening" in [PROTOCOL.md](PROTOCOL.md).
 - **Client traffic is opaque, with one exception.** The relay doesn't otherwise parse frames on a client's lease, and no component logs frame payloads: they can carry private messages and channel keys.
 - **Remote sessions can't take the node's secrets.** Every lease, including admins' and the owner's, is refused the commands that export or replace the node's private key, factory reset it, read its WiFi password, give a contact remote CLI access, or start a wadamesh firmware update. The bridge and the relay both enforce this. See "Node command policy" in [PROTOCOL.md](PROTOCOL.md).
 - **Trust is anchored in the node.** The relay pins each gateway to its node's MeshCore pubkey. A node with a different key (a swapped radio, or one reflashed with a new identity) is refused until an admin accepts the new key.
@@ -226,7 +227,7 @@ On a computer that is already paired (both cases), the installer skips pairing. 
 Run these on the host. Linux needs `sudo`; Windows needs an elevated PowerShell.
 
 ```sh
-meshbridge status                    # green / amber / red, node, last traffic, pause state
+meshbridge status                    # green / amber / red, node, last traffic, pause state, what is reported to SIERRA
 meshbridge pause 1h                  # or: tomorrow (08:00), until-resumed
 meshbridge resume
 meshbridge reconnect                 # look for the node now (after restarting it), not at the next retry
@@ -236,6 +237,8 @@ meshbridge change-node               # switch to a different node (a replacement
 `change-node` finds the new node, tells SIERRA (which re-pins the gateway to it and records the change in its logs), saves it in the config and restarts the service. The gateway keeps its name, token and shared repeaters.
 
 While the node is unavailable, `status` says since when, why, and where it was last connected. The bridge retries on its own about every 30 seconds (plus the time a network scan takes); `reconnect` skips the wait. If a SIERRA client is using the node, `reconnect` needs `-force`, because it ends that session.
+
+`status` also says what the bridge reports to SIERRA about the packets the radio hears, and names the public channels whose messages (text and sender name) are included. No other channel's messages and no direct messages are. Under `[host]` in the config, `share_messages = false` stops the messages and `share_heard = false` stops the whole report; restart the service after changing either.
 
 These talk to the running bridge's control API on `127.0.0.1:8737`, authenticated by the `control.token` file next to the config. A pause with no end time (`until-resumed`) survives a restart. A timed pause doesn't.
 

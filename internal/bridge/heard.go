@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,7 +17,11 @@ import (
 // welcome.listen).
 //
 // Heard packets are reduced to records here, on the host's machine
-// (meshproto.ParseHeard): no payload byte reaches the relay. Records are kept
+// (meshproto.HeardChannels.ParseHeard). Of a payload, a record carries only
+// what is public: the key an advert announces and, if the host shares
+// messages, the sender name and text of a message on a public channel the
+// relay named. No other payload byte reaches the relay, and none of this is
+// ever logged. Records are kept
 // per stretch of listening, a stretch being one unbroken link to one node, so
 // the relay can tell "heard nothing" from "wasn't listening". They wait in
 // memory until the relay acknowledges them, up to maxHeardBuffered.
@@ -48,8 +53,12 @@ type heardBuffer struct {
 	last         int64  // the last time given out
 	boot         string // names this run of the bridge; seq counts from 1 in it
 	seq          uint64
-	on           bool   // the relay asked for records (sticky across reconnects)
-	node         string // the node whose link is up; "" if none
+	on           bool // the relay asked for records (sticky across reconnects)
+	// channels are the public channels whose messages are read into records,
+	// and refused the names the relay sent that aren't one (both sticky too).
+	channels meshproto.HeardChannels
+	refused  []string
+	node     string // the node whose link is up; "" if none
 	// stretches wait for the relay, oldest first.
 	stretches []*stretch
 	buffered  int
@@ -149,6 +158,43 @@ func (h *heardBuffer) setOn(on bool) {
 	h.beginLocked(h.nowLocked())
 }
 
+// maxRefusedShown bounds what is kept of the names a relay sent that aren't
+// public channels', for the host to see.
+const (
+	maxRefusedShown    = meshproto.MaxHeardChannels
+	maxRefusedNameSize = 40
+)
+
+// setChannels sets the public channels whose messages are read, and the
+// names the relay sent that were refused. A message already waiting, of a
+// channel no longer among them, is taken out of its record: nothing leaves
+// for a channel that isn't asked for now. It reports whether the channels
+// changed.
+func (h *heardBuffer) setChannels(c meshproto.HeardChannels, refused []string) bool {
+	refused = slices.Clone(refused[:min(len(refused), maxRefusedShown)])
+	for i, name := range refused {
+		refused[i] = strings.ToValidUTF8(name[:min(len(name), maxRefusedNameSize)], "")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	changed := !slices.Equal(h.channels.Names(), c.Names())
+	h.channels, h.refused = c, refused
+	strip := func(packets []meshproto.HeardPacket) {
+		for i, p := range packets {
+			if p.Message != nil && !c.Has(p.Message.Channel) {
+				packets[i].Message = nil
+			}
+		}
+	}
+	for _, s := range h.stretches {
+		strip(s.packets)
+	}
+	if h.pending != nil {
+		strip(h.pending.Packets)
+	}
+	return changed
+}
+
 // start begins a stretch: the link to node (its pubkey) came up.
 func (h *heardBuffer) start(node string) {
 	h.mu.Lock()
@@ -168,10 +214,24 @@ func (h *heardBuffer) stop() {
 	}
 }
 
+// read keeps a record of a received packet (a PushLogRxData frame), with its
+// message if it is one of the channels'. Anything else is left alone.
+func (h *heardBuffer) read(frame []byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if p, ok := h.channels.ParseHeard(frame); ok {
+		h.addLocked(p)
+	}
+}
+
 // add keeps a record, stamped now.
 func (h *heardBuffer) add(p meshproto.HeardPacket) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.addLocked(p)
+}
+
+func (h *heardBuffer) addLocked(p meshproto.HeardPacket) {
 	now := h.nowLocked() // first: a jump ends the stretch and starts another
 	s := h.open()
 	if s == nil {
@@ -202,7 +262,7 @@ func (h *heardBuffer) next(quiet time.Duration) (meshproto.HeardMsg, bool) {
 		return meshproto.HeardMsg{}, false
 	}
 	s := h.stretches[0]
-	n := min(len(s.packets), meshproto.MaxHeardPackets)
+	n := meshproto.HeardFit(s.packets)
 	m := meshproto.HeardMsg{Type: meshproto.TypeHeard, Boot: h.boot, Node: s.node,
 		From: s.from, Now: now, Lost: s.lost, Packets: slices.Clone(s.packets[:n])}
 	switch {
@@ -253,6 +313,14 @@ func (h *heardBuffer) counts() (on bool, buffered int, sent int64) {
 	return h.on, h.buffered, h.sent
 }
 
+// reading returns the channels whose messages are read, and the names the
+// relay sent that were refused.
+func (h *heardBuffer) reading() (channels, refused []string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.channels.Names(), slices.Clone(h.refused)
+}
+
 // steady is the bridge's clock for heard records: the wall clock at start
 // plus the time run since, so a clock that is set while the bridge runs
 // never puts a record outside its stretch. The relay corrects for a wrong
@@ -264,17 +332,34 @@ func (b *Bridge) offers() []string {
 	l := []string{meshproto.ListenPushes}
 	if b.opts.Config.Host.ShareHeard {
 		l = append(l, meshproto.ListenHeard)
+		if b.opts.Config.Host.ShareMessages {
+			l = append(l, meshproto.ListenMessages)
+		}
 	}
 	return l
 }
 
-// agreed applies welcome.listen to a new session.
-func (b *Bridge) agreed(s *session, want []string) {
+// agreed applies welcome.listen and welcome.heard_channels to a new session.
+// Messages are read only for records the relay asked for, only if the host
+// shares them, and only for names that are public channels': the relay
+// can't give a key, and a name that isn't a public channel's is refused.
+func (b *Bridge) agreed(s *session, welcome meshproto.Welcome) {
 	offers := b.offers()
-	both := func(what string) bool { return slices.Contains(offers, what) && slices.Contains(want, what) }
+	both := func(what string) bool {
+		return slices.Contains(offers, what) && slices.Contains(welcome.Listen, what)
+	}
 	s.pushes = both(meshproto.ListenPushes)
 	s.heard = both(meshproto.ListenHeard)
+	var channels meshproto.HeardChannels
+	var refused []string
+	if s.heard && slices.Contains(offers, meshproto.ListenMessages) {
+		channels, refused = meshproto.NewHeardChannels(welcome.HeardChannels)
+	}
+	changed := b.heard.setChannels(channels, refused)
 	b.heard.setOn(s.heard)
+	if changed { // the names, never what is said on them
+		b.log.Info("public channels whose messages are reported", "channels", strings.Join(channels.Names(), " "), "refused", len(refused))
+	}
 }
 
 // heardLoop sends heard messages while the session lives, one at a time: a

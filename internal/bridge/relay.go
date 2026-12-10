@@ -148,7 +148,7 @@ func (b *Bridge) relaySession(ctx context.Context) (res SessionResult) {
 	defer cancelIO()
 	s := &session{conn: conn, ioCtx: ioCtx, out: make(chan []byte, b.opts.OutQueue), done: make(chan struct{}), leases: map[string]string{},
 		heardAcks: make(chan uint64, 8)}
-	b.agreed(s, welcome.Listen)
+	b.agreed(s, welcome)
 	sctx, cancel := context.WithCancelCause(ctx)
 	b.mu.Lock()
 	b.session, b.relayClass = s, ClassRetry

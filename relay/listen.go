@@ -23,7 +23,9 @@ import (
 //     waiting for arrives (a repeater's telemetry push). They are forwarded
 //     as frames; the relay also copies the ones seen during a lease.
 //   - heard: a record of each packet the node's radio received, made on the
-//     bridge's machine with no payload in it.
+//     bridge's machine. Of the payload it has only what is public: the key
+//     an advert announces and, with Config.HeardChannels and the host's
+//     leave, a public channel message's sender name and text.
 //
 // The relay keeps neither. It hands them to the Listener the embedding
 // program set, which decides what they mean.
@@ -32,13 +34,38 @@ import (
 const (
 	ListenHeard  = meshproto.ListenHeard
 	ListenPushes = meshproto.ListenPushes
+	// listenMessages is what a bridge whose host shares public channels'
+	// messages adds to hello.listen. It is answered with
+	// welcome.heard_channels, not in welcome.listen.
+	listenMessages = meshproto.ListenMessages
+)
+
+// What Config.HeardChannels may name.
+const (
+	// PublicChannelName is the firmware's built-in public channel.
+	PublicChannelName = meshproto.PublicChannelName
+	// MaxHeardChannels is the most channels that may be named.
+	MaxHeardChannels = meshproto.MaxHeardChannels
 )
 
 type (
 	// HeardPacket is one packet a node's radio received.
 	HeardPacket = meshproto.HeardPacket
-	heardMsg    = meshproto.HeardMsg
+	// HeardMessage is a text message heard on a public channel
+	// (HeardPacket.Message). Its text and sender name are what a stranger
+	// typed: the relay never logs them, and whoever shows them must treat
+	// them as untrusted.
+	HeardMessage = meshproto.HeardMessage
+	heardMsg     = meshproto.HeardMsg
 )
+
+// HeardChannelNames returns the names of Config.HeardChannels the relay asks
+// bridges for, and the ones it leaves out: not a public channel's name, or
+// past MaxHeardChannels.
+func HeardChannelNames(names []string) (asked, refused []string) {
+	c, refused := meshproto.NewHeardChannels(names)
+	return c.Names(), refused
+}
 
 // HeardRecord is a HeardPacket with its place in the bridge's message.
 type HeardRecord struct {
@@ -116,6 +143,9 @@ func (r *Relay) listenFor(s *bridgeSession, h *helloMsg) []string {
 		}
 	}
 	s.heard, s.pushes = slices.Contains(out, ListenHeard), slices.Contains(out, ListenPushes)
+	if s.heard && slices.Contains(h.Listen, listenMessages) {
+		s.channels = r.heardChannels
+	}
 	return out
 }
 
@@ -274,7 +304,7 @@ func (r *Relay) bridgeHeard(s *bridgeSession, data []byte) {
 	if !okNode || pinned == "" || node != pinned {
 		// Heard by a node that isn't this gateway's: nobody's.
 		why = "not the gateway's node"
-	} else if hh, ok := heardFrom(m, now, st); ok {
+	} else if hh, ok := heardFrom(m, now, st, s.channels); ok {
 		h = hh
 	} else {
 		why = "times don't hold together"
@@ -323,7 +353,10 @@ func safely(fn func() error) (err error) {
 }
 
 // heardFrom checks a heard message and moves its times to the relay's clock.
-func heardFrom(m heardMsg, now time.Time, st *heardState) (Heard, bool) {
+// channels are the ones the relay asked the session for: a record's message
+// for any other, or one that doesn't hold together, is left out of the
+// record, which is kept.
+func heardFrom(m heardMsg, now time.Time, st *heardState, channels []string) (Heard, bool) {
 	if m.Now <= 0 || m.From <= 0 || m.From > m.To || m.To > m.Now || m.Lost < 0 ||
 		len(m.Packets) > meshproto.MaxHeardPackets {
 		return Heard{}, false
@@ -339,10 +372,20 @@ func heardFrom(m heardMsg, now time.Time, st *heardState) (Heard, bool) {
 			h.Lost++ // received, but not usable
 			continue
 		}
+		if msg := p.Message; msg != nil && !(p.Kind == meshproto.PayloadGroupText && msg.Valid() &&
+			slices.Contains(channels, msg.Channel) && channelHash(msg.Channel) == p.Channel) {
+			p.Message = nil
+		}
 		p.At += skew.Milliseconds()
 		h.Packets = append(h.Packets, HeardRecord{HeardPacket: p, Index: i})
 	}
 	return h, true
+}
+
+// channelHash is a public channel's 1-byte hash as a record gives it.
+func channelHash(name string) string {
+	key, _ := meshproto.PublicChannel(name)
+	return hex.EncodeToString([]byte{meshproto.ChannelHash(key)})
 }
 
 func validHeard(p HeardPacket) bool {
@@ -361,6 +404,8 @@ func validHeard(p HeardPacket) bool {
 	case channel != (p.Channel != ""), channel && !isHex(p.Channel, 1):
 		return false
 	case p.SNR < -40 || p.SNR > 40, p.RSSI < -200 || p.RSSI > 50:
+		return false
+	case p.Sender != "" && (p.Kind != meshproto.PayloadAdvert || !isHex(p.Sender, 32)):
 		return false
 	}
 	return true

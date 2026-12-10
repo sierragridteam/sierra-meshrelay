@@ -42,7 +42,9 @@
 //     withholds, and why).
 //   - Payloads are never logged. Binary frames carry private messages and
 //     channel secrets (CHANNEL_INFO returns the 16-byte key). Log sizes,
-//     counts and timing only. The one exception is the per-gateway debug list
+//     counts and timing only. The same goes for what a heard record carries
+//     of a public channel message (HeardMessage): its text and sender name
+//     are handed to the Listener and never logged. The one exception is the per-gateway debug list
 //     (Config.DebugPayloadGateways), which is off by default and announced
 //     loudly at startup.
 //   - Tokens are stored as SHA-256 hashes only, and shown once at creation.

@@ -42,13 +42,14 @@ type setup struct {
 	tune     func(*bridge.Options)
 	noNode   bool
 	listen   []string // welcome.listen
+	channels []string // welcome.heard_channels
 }
 
 func start(t *testing.T, s setup) *harness {
 	t.Helper()
 	h := &harness{t: t, relay: relaytest.New(token), logs: &syncBuffer{}, done: make(chan struct{})}
 	t.Cleanup(h.relay.Close)
-	h.relay.Listen = s.listen
+	h.relay.Listen, h.relay.HeardChannels = s.listen, s.channels
 	opener := nodelink.TCP{Host: "127.0.0.1", Port: 1} // nothing listens on port 1
 	if !s.noNode {
 		n, err := fakenode.Listen("127.0.0.1:0", s.nodeOpts)

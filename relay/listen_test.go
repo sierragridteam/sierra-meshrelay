@@ -199,7 +199,7 @@ func TestHeardMessagesRefused(t *testing.T) {
 	now := time.UnixMilli(1_765_400_000_000)
 	ms := now.UnixMilli()
 	ok := heardMsg{From: ms - 1000, To: ms, Now: ms}
-	_, good := heardFrom(ok, now, &heardState{})
+	_, good := heardFrom(ok, now, &heardState{}, nil)
 	require.True(t, good)
 	for name, m := range map[string]heardMsg{
 		"ends before it starts":  {From: ms, To: ms - 1, Now: ms},
@@ -208,14 +208,14 @@ func TestHeardMessagesRefused(t *testing.T) {
 		"negative lost":          {From: ms - 1000, To: ms, Now: ms, Lost: -1},
 		"too many records":       {From: ms - 1000, To: ms, Now: ms, Packets: make([]HeardPacket, meshproto.MaxHeardPackets+1)},
 	} {
-		if _, ok := heardFrom(m, now, &heardState{}); ok {
+		if _, ok := heardFrom(m, now, &heardState{}, nil); ok {
 			t.Errorf("%s: accepted", name)
 		}
 	}
 	// A bridge whose clock is years out is corrected, not refused, and a
 	// stretch claimed longer than a bridge can keep is cut.
 	old := ms - 5*365*86400_000
-	h, good := heardFrom(heardMsg{From: old - 30*86400_000, To: old, Now: old}, now, &heardState{})
+	h, good := heardFrom(heardMsg{From: old - 30*86400_000, To: old, Now: old}, now, &heardState{}, nil)
 	require.True(t, good)
 	assert.Equal(t, now, h.To)
 	assert.Equal(t, maxHeardStretch, h.To.Sub(h.From))
@@ -352,7 +352,7 @@ func TestHeardWindowsStayEndToEnd(t *testing.T) {
 	sent := bridge
 	send := func(delay int64) Heard {
 		sent += 5000
-		h, ok := heardFrom(heardMsg{From: sent - 5000, To: sent, Now: sent}, time.UnixMilli(sent+10_000+delay), st)
+		h, ok := heardFrom(heardMsg{From: sent - 5000, To: sent, Now: sent}, time.UnixMilli(sent+10_000+delay), st, nil)
 		require.True(t, ok)
 		return h
 	}
@@ -489,11 +489,136 @@ func TestHeardStretchStillHoldsItsLastPacket(t *testing.T) {
 			{At: to - 60_000, Hash: "0011223344556677", SNR: 5, RSSI: -90},
 			{At: to, Hash: "1011223344556677", SNR: 5, RSSI: -90},
 		}}
-		h, ok := heardFrom(m, time.UnixMilli(m.Now).Add(off), &heardState{})
+		h, ok := heardFrom(m, time.UnixMilli(m.Now).Add(off), &heardState{}, nil)
 		require.True(t, ok)
 		require.Len(t, h.Packets, 2, "skew %v", off)
 		assert.Equal(t, h.From.UnixMilli(), h.Packets[0].At, "skew %v", off)
 		assert.Equal(t, h.To.UnixMilli(), h.Packets[1].At, "skew %v", off)
 		assert.Zero(t, h.Skew%time.Millisecond)
+	}
+}
+
+// welcomeFor connects a bridge offering listen and returns the whole welcome.
+func (h *harness) welcomeFor(gw, pubkey string, offers ...string) (*fakeBridge, map[string]any) {
+	h.t.Helper()
+	ws, _, err := h.dial("/"+gw+"/dial", h.createGateway(gw), BridgeSubprotocol)
+	require.NoError(h.t, err)
+	msg := hello(gw, pubkey)
+	msg["listen"] = offers
+	require.NoError(h.t, ws.WriteJSON(msg))
+	var welcome map[string]any
+	require.NoError(h.t, ws.SetReadDeadline(time.Now().Add(2*time.Second)))
+	require.NoError(h.t, ws.ReadJSON(&welcome))
+	b := &fakeBridge{t: h.t, ws: ws, controls: make(chan map[string]any, 32), closed: make(chan error, 1)}
+	go b.loop()
+	h.t.Cleanup(func() { ws.Close() })
+	return b, welcome
+}
+
+func TestHeardChannelsAskedByNameOnly(t *testing.T) {
+	// What isn't a public channel's name is never sent to a bridge.
+	h := newHarness(t, Config{Listen: []string{ListenHeard}, HeardChannels: []string{
+		"Public", "#fire", "Family", "8b3387e9c5cdea6ac9e5edbaa115cd72", "#fire", "public", "# x"}})
+	_, w := h.welcomeFor("gw-a", pubkeyA, ListenHeard, ListenPushes, "messages")
+	assert.Equal(t, []any{"Public", "#fire"}, w["heard_channels"])
+	for k := range w {
+		assert.Contains(t, []string{"type", "session", "ping_interval_s", "server_time", "listen", "heard_channels"}, k,
+			"the welcome has no field a key could travel in")
+	}
+	st := gatewayStatus(h, "gw-a")
+	assert.Equal(t, []any{"Public", "#fire"}, st["heard_channels"])
+	assert.Equal(t, true, st["shares_messages"])
+
+	// A bridge whose host doesn't share messages (or an older bridge) isn't asked.
+	_, w = h.welcomeFor("gw-b", pubkeyB, ListenHeard, ListenPushes)
+	assert.NotContains(t, w, "heard_channels")
+	assert.Equal(t, []any{"heard"}, w["listen"])
+	st = gatewayStatus(h, "gw-b")
+	assert.Nil(t, st["heard_channels"])
+	assert.Nil(t, st["shares_messages"])
+
+	// Nor is one that offers messages without records, or a relay that takes no records.
+	_, w = h.welcomeFor("gw-c", pubkeyA, ListenPushes, "messages")
+	assert.NotContains(t, w, "heard_channels")
+	h2 := newHarness(t, Config{Listen: []string{ListenPushes}, HeardChannels: []string{"Public"}})
+	_, w = h2.welcomeFor("gw-a", pubkeyA, ListenHeard, ListenPushes, "messages")
+	assert.NotContains(t, w, "heard_channels")
+
+	asked, refused := HeardChannelNames([]string{"Public", "Family", "#fire"})
+	assert.Equal(t, []string{"Public", "#fire"}, asked)
+	assert.Equal(t, []string{"Family"}, refused)
+}
+
+func TestHeardMessageAndSenderPassThrough(t *testing.T) {
+	h := newHarness(t, Config{Listen: []string{ListenHeard}, HeardChannels: []string{"Public", "#fire"}})
+	l := &recListener{}
+	h.relay.SetListener(l)
+	b, _ := h.welcomeFor("gw-a", pubkeyA, ListenHeard, "messages")
+
+	now := time.Now().UnixMilli()
+	fire, _ := meshproto.HashtagChannelKey("#fire")
+	fireHash := channelHash("#fire")
+	require.Equal(t, hexString([]byte{meshproto.ChannelHash(fire)}), fireHash)
+	rec := func(kind int, more map[string]any) map[string]any {
+		m := map[string]any{"t": now - 500, "hash": "0123456789abcdef", "route": 1, "kind": kind, "hops": 0, "snr": 1, "rssi": -90}
+		for k, v := range more {
+			m[k] = v
+		}
+		return m
+	}
+	msg := func(channel, sender, text string) map[string]any {
+		return map[string]any{"channel": channel, "sender": sender, "text": text, "sent_at": "2026-12-10T20:00:00Z"}
+	}
+	sender := strings.Repeat("ab", 32)
+	b.sendJSON(heardJSON(1, pubkeyA, now,
+		rec(5, map[string]any{"channel": fireHash, "message": msg("#fire", "Ridge 2", "smoke to the north")}), // 0: good
+		rec(4, map[string]any{"sender": sender}),                                                              // 1: an advert
+		rec(5, map[string]any{"channel": fireHash, "message": msg("#sierras", "Bob", "not asked for")}),       // 2: another channel
+		rec(5, map[string]any{"channel": fireHash, "message": msg("Family", "Cy", "not public")}),             // 3
+		rec(5, map[string]any{"channel": "00", "message": msg("#fire", "Dee", "wrong hash for the channel")}), // 4
+		rec(5, map[string]any{"channel": fireHash, "message": msg("#fire", "Eve", "line\nbreak")}),            // 5
+		rec(5, map[string]any{"channel": fireHash, "message": msg("#fire", strings.Repeat("n", 65), "hi")}),   // 6
+		rec(5, map[string]any{"channel": fireHash, "message": msg("#fire", "Fay", strings.Repeat("x", 161))}), // 7
+		rec(2, map[string]any{"message": msg("#fire", "Gus", "in a direct message's record")}),                // 8
+		rec(2, map[string]any{"sender": sender}),                                                              // 9: dropped
+		rec(4, map[string]any{"sender": "ABCD"}),                                                              // 10: dropped
+		rec(4, nil),                                                                                           // 11: an advert whose signature didn't hold
+	))
+	b.expectAck(1)
+	eventually(t, 2*time.Second, func() bool { _, n := l.counts(); return n == 1 }, "no heard")
+	got := l.heard[0]
+	require.Len(t, got.Packets, 10)
+	assert.Equal(t, 2, got.Lost, "the two records with a sender they can't have")
+	require.NotNil(t, got.Packets[0].Message)
+	assert.Equal(t, HeardMessage{Channel: "#fire", Sender: "Ridge 2", Text: "smoke to the north",
+		SentAt: time.Date(2026, 12, 10, 20, 0, 0, 0, time.UTC)}, *got.Packets[0].Message)
+	assert.Equal(t, sender, got.Packets[1].Sender)
+	for i, p := range got.Packets[2:] {
+		assert.Nil(t, p.Message, "record %d keeps no message", p.Index)
+		assert.Empty(t, p.Sender, "record %d", i+2)
+	}
+	assert.Equal(t, 11, got.Packets[9].Index)
+}
+
+// A bridge that wasn't asked for messages has them left out, whatever it sends.
+func TestHeardMessageFromABridgeNotAsked(t *testing.T) {
+	for name, cfg := range map[string]Config{
+		"no channels configured": {Listen: []string{ListenHeard}},
+		"host doesn't share":     {Listen: []string{ListenHeard}, HeardChannels: []string{"Public"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, cfg)
+			l := &recListener{}
+			h.relay.SetListener(l)
+			b, _ := h.welcomeFor("gw-a", pubkeyA, ListenHeard)
+			now := time.Now().UnixMilli()
+			b.sendJSON(heardJSON(1, pubkeyA, now, map[string]any{"t": now - 500, "hash": "0123456789abcdef", "route": 1,
+				"kind": 5, "hops": 0, "snr": 1, "rssi": -90, "channel": channelHash("Public"),
+				"message": map[string]any{"channel": "Public", "sender": "Ann", "text": "hi", "sent_at": "2026-12-10T20:00:00Z"}}))
+			b.expectAck(1)
+			eventually(t, 2*time.Second, func() bool { _, n := l.counts(); return n == 1 }, "no heard")
+			require.Len(t, l.heard[0].Packets, 1)
+			assert.Nil(t, l.heard[0].Packets[0].Message)
+		})
 	}
 }

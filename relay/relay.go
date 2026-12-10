@@ -77,6 +77,14 @@ type Config struct {
 	// lease (ListenHeard, ListenPushes; see listen.go). Empty asks for
 	// nothing: frames from an unleased node are dropped, as before.
 	Listen []string
+	// HeardChannels names the public channels whose text messages bridges
+	// are asked to put in their heard records (HeardPacket.Message), with
+	// ListenHeard: PublicChannelName, or a hashtag name such as "#fire". At
+	// most MaxHeardChannels; a name that isn't a public channel's is left
+	// out (HeardChannelNames says which are taken). Only a name is sent: the
+	// bridge works out the key, and its host can decline (hello.listen has
+	// no ListenMessages then, and no record of theirs carries a message).
+	HeardChannels []string
 }
 
 func (c Config) withDefaults() Config {
@@ -150,11 +158,13 @@ type Relay struct {
 	lockout *ipLockout
 	pairs   *pairingState
 
-	logMu      sync.Mutex
-	listener   Listener                // guarded by mu
-	logPending map[string]*pendingLogs // bridge log lines waiting to be written
-	debug      map[string]bool
-	m          metrics
+	logMu    sync.Mutex
+	listener Listener // guarded by mu
+	// heardChannels is Config.HeardChannels as bridges are asked for it.
+	heardChannels []string
+	logPending    map[string]*pendingLogs // bridge log lines waiting to be written
+	debug         map[string]bool
+	m             metrics
 
 	lifeMu  sync.Mutex         // guards cancel and halted: Init runs on prefab's goroutine, Stop on the handoff's
 	cancel  context.CancelFunc // stops Run; set by Init
@@ -318,6 +328,12 @@ func New(ctx context.Context, cfg Config, st Storage) *Relay {
 	}
 	if r.gate == nil {
 		r.gate = openGate{}
+	}
+	var refused []string
+	r.heardChannels, refused = HeardChannelNames(cfg.HeardChannels)
+	if len(refused) > 0 {
+		logging.Warnw(r.ctx, "HeardChannels: left out what isn't a public channel's name (\"Public\" or a hashtag name), or is past the limit",
+			"left_out", len(refused), "asked", len(r.heardChannels))
 	}
 	for _, g := range cfg.DebugPayloadGateways {
 		r.debug[g] = true

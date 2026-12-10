@@ -55,9 +55,17 @@ type Host struct {
 	AutoUpdate bool `toml:"auto_update"`
 	// ShareHeard tells the relay which packets the node's radio hears, when
 	// SIERRA asks: each packet's identifier, type, hop count, path and
-	// signal, never its content, and never who a direct message is from or
-	// to. SIERRA uses it to measure how well messages get through.
+	// signal, and for a node's advert the key of the node it announces.
+	// Never who a direct message is from or to, and never a packet's
+	// content, but for what ShareMessages adds. SIERRA uses it to measure
+	// how well messages get through.
 	ShareHeard bool `toml:"share_heard"`
+	// ShareMessages adds, to those reports, the text and sender name of
+	// messages on the public channels SIERRA names (the built-in Public
+	// channel and hashtag channels, which anyone can read). Never a private
+	// channel's messages or a direct message. It does nothing without
+	// ShareHeard.
+	ShareMessages bool `toml:"share_messages"`
 }
 
 // Log configures logging.
@@ -74,7 +82,7 @@ func Default() Config {
 	return Config{
 		Relay: DefaultRelay,
 		Node:  Node{Link: LinkAuto, Baud: 115200, TCPPort: 5000},
-		Host:  Host{KeepAwake: true, SendLogs: true, AutoUpdate: true, ShareHeard: true},
+		Host:  Host{KeepAwake: true, SendLogs: true, AutoUpdate: true, ShareHeard: true, ShareMessages: true},
 		Log:   Log{Level: "info"},
 	}
 }

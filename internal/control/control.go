@@ -165,6 +165,13 @@ type StatusDoc struct {
 	// bridge reports them (host.share_heard); HeardSent counts them.
 	SharesHeard bool  `json:"shares_heard"`
 	HeardSent   int64 `json:"heard_sent,omitempty"`
+	// MessageChannels are the public channels whose messages (text and sender
+	// name) are in those reports now; RefusedChannels the names SIERRA's
+	// relay asked for that this bridge won't report, not being public
+	// channels'; MessagesAllowed is host.share_messages (with share_heard).
+	MessageChannels []string `json:"message_channels,omitempty"`
+	RefusedChannels []string `json:"refused_channels,omitempty"`
+	MessagesAllowed bool     `json:"messages_allowed"`
 	// NodeDownSince is when the node became unavailable, while it is.
 	NodeDownSince *time.Time `json:"node_down_since,omitempty"`
 }
@@ -187,6 +194,7 @@ func Describe(st bridge.Status, gateway, version string) StatusDoc {
 		Gateway: gateway, Version: version, RelayConnected: st.RelayConnected,
 		Paused: st.Paused, ClientAttached: st.Attached,
 		SharesHeard: st.SharesHeard, HeardSent: st.HeardSent,
+		MessageChannels: st.MessageChannels, RefusedChannels: st.RefusedChannels, MessagesAllowed: st.MessagesAllowed,
 		Node: NodeDoc{State: st.Node.State, Name: st.Node.Name, Model: st.Node.Model, FW: st.Node.FW,
 			Pubkey: st.Node.Pubkey, Link: st.LinkKind, Detail: st.LinkDetail, Error: st.Node.Error},
 	}

@@ -69,20 +69,51 @@ func GroupTextPayload(key [ChannelKeySize]byte, timestamp uint32, sender, text s
 	for len(plain)%aes.BlockSize != 0 { // the last block is zero-padded
 		plain = append(plain, 0)
 	}
-	block, err := aes.NewCipher(key[:])
-	if err != nil {
-		return nil, err
-	}
-	out := make([]byte, 1+2+len(plain))
+	return sealGroup(key, plain), nil
+}
+
+// groupMACSize is CIPHER_MAC_SIZE: the bytes of HMAC-SHA256 a packet carries.
+const groupMACSize = 2
+
+// sealGroup is Mesh::createGroupDatagram's payload for a plaintext already
+// padded to whole blocks: the channel hash, the MAC, the ciphertext.
+func sealGroup(key [ChannelKeySize]byte, plain []byte) []byte {
+	block, _ := aes.NewCipher(key[:]) // a 16-byte key is always accepted
+	out := make([]byte, 1+groupMACSize+len(plain))
 	out[0] = ChannelHash(key)
-	for i := 0; i < len(plain); i += aes.BlockSize { // AES-128, each block alone
-		block.Encrypt(out[3+i:], plain[i:i+aes.BlockSize])
+	for i := 0; i+aes.BlockSize <= len(plain); i += aes.BlockSize { // AES-128, each block alone
+		block.Encrypt(out[1+groupMACSize+i:], plain[i:i+aes.BlockSize])
 	}
-	// The MAC is keyed with the 32 bytes the firmware keeps: the key, then zeros.
+	copy(out[1:1+groupMACSize], groupMAC(key, out[1+groupMACSize:]))
+	return out
+}
+
+// groupMAC is the HMAC-SHA256 over a channel packet's ciphertext. It is keyed
+// with the 32 bytes the firmware keeps: the key, then zeros.
+func groupMAC(key [ChannelKeySize]byte, cipher []byte) []byte {
 	mac := hmac.New(sha256.New, append(key[:], make([]byte, 32-ChannelKeySize)...))
-	mac.Write(out[3:])
-	copy(out[1:3], mac.Sum(nil))
-	return out, nil
+	mac.Write(cipher)
+	return mac.Sum(nil)
+}
+
+// openGroup is Utils::MACThenDecrypt for a channel packet's payload: the
+// plaintext (zero-padded to whole blocks), if the payload carries key's
+// channel hash and its MAC is the one key gives. The MAC is 2 bytes and the
+// hash 1, so a packet of another channel passes about once in 65,536 tries of
+// those that share the hash; what comes out then is noise, not that
+// channel's text, since it was encrypted with another key.
+func openGroup(key [ChannelKeySize]byte, payload []byte) ([]byte, bool) {
+	cipher := payload[min(len(payload), 1+groupMACSize):]
+	if len(cipher) == 0 || len(cipher)%aes.BlockSize != 0 || payload[0] != ChannelHash(key) ||
+		!hmac.Equal(payload[1:1+groupMACSize], groupMAC(key, cipher)[:groupMACSize]) {
+		return nil, false
+	}
+	block, _ := aes.NewCipher(key[:])
+	plain := make([]byte, len(cipher))
+	for i := 0; i < len(cipher); i += aes.BlockSize {
+		block.Decrypt(plain[i:], cipher[i:i+aes.BlockSize])
+	}
+	return plain, true
 }
 
 // PacketHash is the firmware's hash of a packet with this payload type and
