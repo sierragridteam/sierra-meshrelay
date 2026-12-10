@@ -532,6 +532,9 @@ func (r *Relay) gatewayStatusLocked(g *gwState) gatewayStatusMsg {
 
 // Acquire grants a lease, or explains why not.
 func (r *Relay) Acquire(req LeaseRequest) (*Lease, error) {
+	if req.Holder == nil {
+		return nil, errors.New("relay: a lease needs a holder")
+	}
 	now := r.now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -579,6 +582,18 @@ func (r *Relay) Acquire(req LeaseRequest) (*Lease, error) {
 		"preempt", req.Preempt)
 	l.holder.Notify(r.leaseMsgLocked(g, l))
 	return l, nil
+}
+
+// GatewayUsable reports whether a gateway's node could be used right now:
+// its bridge is connected and its node is the pinned one, connected and not
+// paused. One that someone holds a lease on is usable. Nothing is asked of
+// the bridge or recorded: it is for a caller that only needs to know whether
+// what the node hears can still reach the relay.
+func (r *Relay) GatewayUsable(gateway string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	g := r.gws[gateway]
+	return !r.stopping && g != nil && g.bridge != nil && r.usableLocked(g)
 }
 
 func (r *Relay) leaseMsgLocked(g *gwState, l *Lease) leaseMsg {
