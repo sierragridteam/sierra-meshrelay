@@ -42,12 +42,13 @@ const repeaterWarning = `Before you share it:
     the repeater's status.
   • Any SIERRA gateway in range of the repeater may be used to log in to
     it, not just yours.
-  • Best is the repeater's read-only password (firmware 1.19: set
-    ro.password …). With it the repeater tells SIERRA when its battery or
-    temperature changes, so SIERRA asks it less often. It can't change
-    anything on the repeater.
-  • A guest password works too: SIERRA then asks for the status on a
-    schedule. An admin password works, but gives full control.
+  • SIERRA asks for the repeater's admin password. It gives full control
+    of the repeater; today SIERRA only reads it, and the repeater tells
+    SIERRA when its battery or temperature changes (firmware 1.19), so
+    SIERRA asks it less often.
+  • A read-only password (firmware 1.19: set ro.password …) works the
+    same for reading and can't change anything on the repeater. A guest
+    password works too: SIERRA then asks for the status on a schedule.
   • You can stop sharing it at any time with: meshbridge repeater remove
 `
 
@@ -55,11 +56,8 @@ const repeaterWarning = `Before you share it:
 // they used.
 func accessAdvice(access string) string {
 	switch access {
-	case "admin":
-		return "\nThe repeater treats the node as an admin: that was the admin password, or the node\n" +
-			"logged in with it before (the repeater remembers). SIERRA only reads the repeater, so a\n" +
-			"read-only password is enough (firmware 1.19: set ro.password …, or set guest.password …\n" +
-			"on older firmware). If you gave the admin password, set one of those and run this again.\n"
+	case "read_only":
+		return "\nThat was a read-only password: SIERRA reads the repeater and can't change anything on it.\n"
 	case "guest":
 		return "\nThat was a guest password: SIERRA will ask the repeater for its status on a schedule.\n" +
 			"On firmware 1.19 a read-only password (set ro.password …) lets the repeater report\n" +
@@ -157,7 +155,7 @@ func runRepeater(ctx context.Context, c *admin.Client, sub string, pos []string,
 				return nil
 			}
 		}
-		pw, err := readPassword(in, "Repeater password (read-only or guest; Enter for none): ")
+		pw, err := readPassword(in, "Repeater password (admin; read-only or guest also work; Enter for none): ")
 		if err != nil {
 			return err
 		}

@@ -253,7 +253,7 @@ Run these on the bridge's computer (with sudo, or as an administrator on Windows
 SIERRA logs in to a shared repeater over the mesh to read its status (battery, airtime, packet counts) for the Grid:
 - Any SIERRA gateway in range may be used, not only the one that shared it.
 - The relay checks the password by logging in before it stores it, encrypted.
-- A guest password is enough, and it can only read status.
+- SIERRA asks for the admin password. A read-only or guest password is accepted too, and can only read status.
 - Removing a repeater deletes its password.
 
 ### Using a remote gateway (client mode)

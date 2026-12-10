@@ -492,7 +492,7 @@ func cmdAdmin(args []string) (err error) {
 				}
 				pubkey = pick.Pubkey
 			}
-			pw, err := readPassword(in, "Repeater password (read-only or guest; Enter for none): ")
+			pw, err := readPassword(in, "Repeater password (admin; read-only or guest also work; Enter for none): ")
 			if err != nil {
 				return err
 			}

@@ -441,7 +441,7 @@ The relay can't verify a node's identity (the bridge reports it), so the pin gua
 
 ### Shared repeaters: `gateway/repeaters`
 
-A host shares a MeshCore repeater with SIERRA by giving its password (preferably the read-only one, else the guest one). The relay then logs in to it over the mesh, through this gateway or any other in range, to read its status. Before sharing, the bridge must tell the host that any SIERRA gateway in range may be used to log in to the repeater.
+A host shares a MeshCore repeater with SIERRA by giving its password (the admin one; the read-only or the guest one is accepted too). The relay then logs in to it over the mesh, through this gateway or any other in range, to read its status. Before sharing, the bridge must tell the host that any SIERRA gateway in range may be used to log in to the repeater.
 
 | Method & path | Does |
 |---|---|
