@@ -1,7 +1,8 @@
 // Package meshops runs MeshCore companion-protocol operations over any frame
 // transport, such as a relay lease. It covers contacts, repeater login,
 // status and telemetry, which is what a poller needs to read a remote
-// repeater through a gateway's node.
+// repeater through a gateway's node, and channels (channel.go), to send a
+// message on one.
 //
 // Frames are payloads only: no '<'/'>' header and no length. Session parses
 // only the replies to the commands it sends and drops everything else

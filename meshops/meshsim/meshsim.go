@@ -11,6 +11,8 @@ import (
 	"encoding/hex"
 	"sync"
 	"time"
+
+	"github.com/sierragridteam/sierra-meshrelay/meshproto"
 )
 
 // Repeater is a repeater in the fake node's radio range.
@@ -57,6 +59,9 @@ type Node struct {
 	pendingStatus string
 	reqTag        uint32
 	out           func([]byte) // where frames the node sends on its own go
+	name          string       // the node's own name, put in front of channel messages
+	channels      []channel    // channel slots; an empty one has no name and a zero key
+	sent          [][]byte     // packets the node transmitted for channel messages
 
 	// MaxContacts is the contacts table size (default 100).
 	MaxContacts int
@@ -65,6 +70,56 @@ type Node struct {
 
 	Logins, StatusReqs, TelemetryReqs int
 	Subscribes, Pushes                int
+}
+
+// channel is one channel slot.
+type channel struct {
+	name string
+	key  [meshproto.ChannelKeySize]byte
+}
+
+// defaultChannelSlots is how many channel slots New gives a node. Builds
+// have 1, 8 or 40.
+const defaultChannelSlots = 8
+
+// SetName sets the node's own name, which it puts in front of the channel
+// messages it sends (default "Node").
+func (n *Node) SetName(name string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.name = name
+}
+
+// SetChannelSlots gives the node this many channel slots, keeping what the
+// first ones hold.
+func (n *Node) SetChannelSlots(slots int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	next := make([]channel, slots)
+	copy(next, n.channels)
+	n.channels = next
+}
+
+// PutChannel writes a channel slot, as the host's own app would.
+func (n *Node) PutChannel(idx int, name string, key [meshproto.ChannelKeySize]byte) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.channels[idx] = channel{name: name, key: key}
+}
+
+// ChannelAt returns what a slot holds.
+func (n *Node) ChannelAt(idx int) (name string, key [meshproto.ChannelKeySize]byte) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.channels[idx].name, n.channels[idx].key
+}
+
+// Sent returns the packets the node has transmitted for channel messages,
+// each as another radio in range receives it (meshproto.FloodPacket).
+func (n *Node) Sent() [][]byte {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([][]byte(nil), n.sent...)
 }
 
 // sub is a telemetry subscription held by a repeater for this node.
@@ -92,7 +147,8 @@ type contact struct {
 func New(heard ...*Repeater) *Node {
 	n := &Node{repeaters: map[string]*Repeater{}, lastLogin: map[string]uint32{}, roles: map[string]byte{},
 		subs: map[string]*sub{}, MaxContacts: 100,
-		MeshDelay: 20 * time.Millisecond}
+		MeshDelay: 20 * time.Millisecond, name: "Node", channels: make([]channel, defaultChannelSlots)}
+	n.channels[0] = channel{name: "Public", key: meshproto.PublicChannelKey}
 	for _, r := range heard {
 		n.AddInRange(r)
 		pk, _ := hex.DecodeString(r.Pubkey)
@@ -272,6 +328,60 @@ func (n *Node) Handle(f []byte, reply func([]byte)) bool {
 	errFrame := func(code byte) { reply([]byte{1, code}) }
 	n.out = reply
 	switch f[0] {
+	case 3: // SEND_CHANNEL_TXT_MSG: txt_type, channel_idx, timestamp, text
+		if len(f) < 7 {
+			return false
+		}
+		if f[1] != 0 {
+			errFrame(1) // not plain text
+			break
+		}
+		if int(f[2]) >= len(n.channels) {
+			errFrame(2)
+			break
+		}
+		// BaseChatMesh::sendGroupMessage: "<name>: <text>", cut to MAX_TEXT_LEN.
+		text := string(f[7:])
+		if over := len(n.name) + 2 + len(text) - meshproto.MaxGroupText; over > 0 {
+			text = text[:len(text)-over]
+		}
+		payload, err := meshproto.GroupTextPayload(n.channels[f[2]].key, binary.LittleEndian.Uint32(f[3:7]), n.name, text)
+		if err != nil {
+			errFrame(2)
+			break
+		}
+		n.sent = append(n.sent, meshproto.FloodPacket(meshproto.PayloadGroupText, payload))
+		reply([]byte{0})
+	case 31: // GET_CHANNEL
+		if len(f) < 2 {
+			return false
+		}
+		if int(f[1]) >= len(n.channels) {
+			errFrame(2)
+			break
+		}
+		c := n.channels[f[1]]
+		out := make([]byte, 2+32+meshproto.ChannelKeySize)
+		out[0], out[1] = 18, f[1]
+		copy(out[2:2+31], c.name)
+		copy(out[2+32:], c.key[:])
+		reply(out)
+	case 32: // SET_CHANNEL: idx, name[32], secret[16]
+		if len(f) >= 2+32+32 {
+			errFrame(1) // 256-bit keys aren't supported
+			break
+		}
+		if len(f) < 2+32+meshproto.ChannelKeySize {
+			return false
+		}
+		if int(f[1]) >= len(n.channels) {
+			errFrame(2)
+			break
+		}
+		c := channel{name: cstr(f[2 : 2+32])}
+		copy(c.key[:], f[2+32:])
+		n.channels[f[1]] = c
+		reply([]byte{0})
 	case 4: // GET_CONTACTS
 		reply(binary.LittleEndian.AppendUint32([]byte{2}, uint32(len(n.contacts))))
 		for _, c := range n.contacts {

@@ -130,6 +130,17 @@ With `Config.Listen` (`heard`, `pushes`; empty by default) the relay asks each b
 - **Visible to admins.** `GET /gateways` shows `listening` per live session; the metrics count `pushes_total` and `heard_packets_total`.
 - **Hosts.** Turning `heard` on for a deployment makes every bridge with `share_heard` (the default) report. Tell hosts before turning it on.
 
+### Channel checks (implementation)
+
+`Relay.SendChannelCheck` has a gateway's node send one text message on a hashtag channel, under a lease, and returns the hash of the packet that carries it. Any radio that hears the message, by any path, reports that same hash in its heard records (`HeardPacket.Hash`), so a consumer can tell which radios a message from this one reached without anyone's message text being read. When to send, how often and what to make of the answers is the consumer's.
+
+- **It transmits from a host's radio.** One flood packet per check, which repeaters carry on. Don't schedule checks on a deployment until its hosts have agreed to that.
+- **A hashtag channel only.** Its key is the first 16 bytes of SHA-256 over the name (`meshproto.HashtagChannelKey`), so anyone who knows the name reads it. The text must hold nothing private; the node puts its own name in front.
+- **The host's channels are never written.** The channel is looked for by key. If the node doesn't have it, it goes into the first empty slot (no name and an all-zero key) and stays there; with no empty slot the check fails with `ErrNoFreeChannel` and nothing is sent. A board with one slot holds only Public, so it never sends a check.
+- **The hash is worked out, not read back.** The node answers a send with OK and nothing else, so the relay builds the packet the firmware will (`meshproto.GroupTextPayload`: the node's name from `SELF_INFO`, the timestamp given with the command, AES-128 per block, a 2-byte HMAC) and hashes it as the firmware does. The layout is read from MeshCore `companion-v1.19.0` and checked against vectors worked out with other tools; it has not been tried on a radio. If a firmware builds the packet differently, every receiver reads as not having heard, so try one check by hand against real radios before trusting the results.
+- **On any error the hash is empty**, including a lease that ended mid-way (when the node may or may not have sent): a check that might not have gone out is never reported as one that did.
+- `meshops` has the pieces (`Channels`, `EnsureChannel`, `SendChannelText`); `meshops/meshsim` has channel slots and keeps the packets it "sent" (`Sent`).
+
 ### Pause (implementation)
 
 `node_status` with `state: "paused"` ends any lease at once with `lease_ending` reason `host_paused` (`in_s: 0`), and new clients get `gateway_status` (carrying `until`) then `error` `node_paused`. The public status reports `node_state: "paused"` and `ready: false`. Leases are available again as soon as the bridge reports `connected`.
