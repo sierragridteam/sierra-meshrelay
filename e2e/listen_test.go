@@ -14,7 +14,7 @@ import (
 type listener struct {
 	mu     sync.Mutex
 	pushes []relay.Push
-	heard  []relay.HeardPacket
+	heard  []relay.HeardRecord
 	spans  int
 }
 

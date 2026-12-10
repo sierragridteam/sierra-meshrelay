@@ -40,6 +40,14 @@ type (
 	heardMsg    = meshproto.HeardMsg
 )
 
+// HeardRecord is a HeardPacket with its place in the bridge's message.
+type HeardRecord struct {
+	HeardPacket
+	// Index is the record's place in the message as the bridge sent it. With
+	// Heard's Pubkey, Boot and Seq it names the record for good.
+	Index int
+}
+
 // Push is a binary response a node sent on its own.
 type Push struct {
 	Gateway string
@@ -61,8 +69,8 @@ type Heard struct {
 	// message within the run. A bridge sends a message again, unchanged,
 	// until it is acknowledged, and the relay hands each on once; but the
 	// relay forgets what it took when it restarts, so one may come twice.
-	// (Pubkey, Boot, Seq) and a record's place in Packets name a record for
-	// good; its time doesn't, since Skew is estimated anew.
+	// (Pubkey, Boot, Seq) and a record's Index name a record for good; its
+	// time doesn't, since Skew is estimated anew.
 	Boot string
 	Seq  uint64
 	// From and To bound the stretch, by the relay's clock: the bridge's
@@ -77,7 +85,7 @@ type Heard struct {
 	// Lost counts packets received in the stretch that aren't in Packets:
 	// the bridge had no room to keep them, or the relay couldn't use them.
 	Lost    int
-	Packets []HeardPacket
+	Packets []HeardRecord
 }
 
 // Listener hears what nodes send on their own. Both methods are called on
@@ -143,8 +151,12 @@ func (r *Relay) pushLocked(g *gwState, b *bridgeSession, frame []byte) *Push {
 // heardState is where one run of a gateway's bridge has got to with its
 // heard messages.
 type heardState struct {
-	seq  uint64    // the last message taken
-	used time.Time // when a message of this run last arrived
+	seq uint64 // the last message taken
+	// taking is the message the listener is being handed right now. It
+	// arriving again meanwhile (the bridge reconnected and sent it on the
+	// new session) is left unanswered, so it isn't handed over twice.
+	taking uint64
+	used   time.Time // when a message of this run last arrived
 	// skew is the bridge clock's distance from the relay's, as estimated
 	// for this run. A bridge's clock for these never steps, so one estimate
 	// serves a whole run and its windows stay end to end.
@@ -251,6 +263,10 @@ func (r *Relay) bridgeHeard(s *bridgeSession, data []byte) {
 		ack(m.Seq) // sent again: the relay already has it
 		return
 	}
+	if m.Seq == st.taking {
+		r.mu.Unlock()
+		return // being taken on another session: the bridge will ask again
+	}
 	pinned := g.pinned
 	node, okNode := meshproto.NormalizePubkey(m.Node)
 	var h Heard
@@ -275,19 +291,22 @@ func (r *Relay) bridgeHeard(s *bridgeSession, data []byte) {
 		ack(m.Seq)
 		return
 	}
+	st.taking = m.Seq
 	r.mu.Unlock()
 
 	h.Gateway, h.Pubkey, h.Boot, h.Seq = s.gateway, pinned, m.Boot, m.Seq
-	if err := safely(func() error { return l.Heard(h) }); err != nil {
+	err := safely(func() error { return l.Heard(h) })
+	r.mu.Lock()
+	st.taking = 0
+	if err == nil {
+		st.seq = max(st.seq, m.Seq)
+	}
+	r.mu.Unlock()
+	if err != nil {
 		logging.Warnw(r.ctx, "the listener didn't take a heard message; the bridge will send it again",
 			"gateway", s.gateway, "error", err.Error())
 		return
 	}
-	// Taken: only this goroutine reads this session, so the same message
-	// can't have come again meanwhile.
-	r.mu.Lock()
-	st.seq = max(st.seq, m.Seq)
-	r.mu.Unlock()
 	r.m.heardPackets.Add(int64(len(h.Packets)))
 	ack(m.Seq)
 }
@@ -312,13 +331,13 @@ func heardFrom(m heardMsg, now time.Time, st *heardState) (Heard, bool) {
 	skew := st.estimate(now.Sub(time.UnixMilli(m.Now)))
 	m.From = max(m.From, m.To-maxHeardStretch.Milliseconds())
 	h := Heard{From: time.UnixMilli(m.From).Add(skew), To: time.UnixMilli(m.To).Add(skew), Skew: skew, Lost: m.Lost}
-	for _, p := range m.Packets {
+	for i, p := range m.Packets {
 		if !validHeard(p) || p.At < m.From || p.At > m.To {
 			h.Lost++ // received, but not usable
 			continue
 		}
 		p.At += skew.Milliseconds()
-		h.Packets = append(h.Packets, p)
+		h.Packets = append(h.Packets, HeardRecord{HeardPacket: p, Index: i})
 	}
 	return h, true
 }

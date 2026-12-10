@@ -190,6 +190,7 @@ func TestHeardReachesTheListenerOnTheRelaysClock(t *testing.T) {
 	require.Len(t, got.Packets, 1)
 	p := got.Packets[0]
 	assert.Equal(t, "aabb", p.Path)
+	assert.Equal(t, 0, p.Index)
 	assert.InDelta(t, got.To.UnixMilli()-500, p.At, 1)
 	assert.EqualValues(t, 1, h.relay.Metrics().HeardPackets)
 }
@@ -395,6 +396,40 @@ func TestHeardRunsKeepTheirPlace(t *testing.T) {
 	a2.expectAck(1)
 	_, n := l.counts()
 	assert.Equal(t, 1, n)
+}
+
+// The bridge reconnects while the listener is still busy with a message and
+// sends it on the new session: it isn't handed over a second time.
+func TestHeardNotHandedOverTwiceAcrossSessions(t *testing.T) {
+	h := newHarness(t, Config{Listen: []string{ListenHeard}})
+	l := &recListener{}
+	entered, release := make(chan struct{}, 4), make(chan struct{})
+	calls := 0
+	l.fail = func() error { // called with l.mu held
+		calls++
+		entered <- struct{}{}
+		l.mu.Unlock()
+		<-release
+		l.mu.Lock()
+		return nil
+	}
+	h.relay.SetListener(l)
+	tok := h.createGateway("gw-a")
+	now := time.Now().UnixMilli()
+	a, _ := h.listeningBridge("gw-a", tok, pubkeyA, ListenHeard)
+	a.sendJSON(heardJSON(1, pubkeyA, now))
+	<-entered
+	b, _ := h.listeningBridge("gw-a", tok, pubkeyA, ListenHeard)
+	b.sendJSON(heardJSON(1, pubkeyA, now))
+	b.sendJSON(map[string]any{"type": "error", "code": "second-read"})
+	eventually(t, 2*time.Second, func() bool { return strings.Contains(h.logs.String(), "second-read") }, "not read")
+	close(release)
+	// Taken once; sent again afterwards it is acknowledged as had.
+	b.sendJSON(heardJSON(1, pubkeyA, now))
+	b.expectAck(1)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	assert.Equal(t, 1, calls)
 }
 
 // With nobody to hand a message to, it isn't acknowledged: the bridge keeps

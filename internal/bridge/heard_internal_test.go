@@ -212,15 +212,58 @@ func TestSleepEndsTheStretch(t *testing.T) {
 	}
 	// The computer's clock set back, or forward a little, changes nothing.
 	h.took(b.Seq)
-	wall.ms -= 3_600_000
+	wall.ms -= 2 * 3_600_000
 	tick(10)
 	h.add(meshproto.HeardPacket{})
-	wall.ms += 3_600_000 + 20_000
+	wall.ms += 3000
 	tick(10)
 	h.add(meshproto.HeardPacket{})
 	c, _ := h.next(time.Hour)
 	if c.From != b.To || len(c.Packets) != 2 || c.To != woke+20 {
 		t.Fatalf("after the clock was set: %+v", c)
+	}
+	h.took(c.Seq)
+
+	// A sleep after the clock was set back is still a sleep: the gain is
+	// measured from the last reading, not from when the bridge started.
+	tick(1000)
+	h.touch()
+	wall.ms += 3_600_000
+	tick(200)
+	h.add(meshproto.HeardPacket{Path: "03"})
+	d, _ := h.next(time.Hour)
+	h.took(d.Seq)
+	e, _ := h.next(time.Hour)
+	if d.From != c.To || d.To != woke+1020 || len(d.Packets) != 0 {
+		t.Fatalf("up to the second sleep: %+v", d)
+	}
+	if want := woke + 1020 + 3_600_000 + 200; e.From != want || len(e.Packets) != 1 || e.Packets[0].At != want {
+		t.Fatalf("after the second sleep: %+v (want %d)", e, want)
+	}
+
+	// Two short naps are two gaps, each where it happened.
+	h.took(e.Seq)
+	for range 2 {
+		tick(1000)
+		h.touch()
+		wall.ms += 20_000
+		tick(100)
+		h.touch()
+	}
+	var spans [][2]int64
+	for {
+		m, ok := h.next(0)
+		if !ok {
+			break
+		}
+		spans = append(spans, [2]int64{m.From, m.To})
+		h.took(m.Seq)
+		if len(spans) > 5 {
+			break
+		}
+	}
+	if len(spans) < 3 || spans[1][0]-spans[0][1] != 20_100 || spans[2][0]-spans[1][1] != 20_100 {
+		t.Fatalf("spans %v", spans)
 	}
 }
 

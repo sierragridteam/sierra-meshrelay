@@ -42,7 +42,9 @@ type heardBuffer struct {
 	// mu, so they are in order. The bridge's never steps (Bridge.steady).
 	// wall is the computer's clock, which may: see jumpLocked.
 	steady, wall func() time.Time
-	offset       int64  // ms added to steady: what jumps have moved the clock by
+	offset       int64 // ms added to steady: what jumps have moved the clock by
+	lead         int64 // wall minus steady at the last reading
+	leadSet      bool
 	last         int64  // the last time given out
 	boot         string // names this run of the bridge; seq counts from 1 in it
 	seq          uint64
@@ -63,31 +65,41 @@ func newBoot() string {
 	return hex.EncodeToString(b[:])
 }
 
-// maxClockJump is how far the computer's clock may run ahead of the steady
-// one before the bridge takes it that time passed unseen.
-const maxClockJump = 30 * time.Second
+// maxClockJump is how far the computer's clock may gain on the steady one
+// between two readings before the bridge takes it that time passed unseen.
+// The bridge reads the clock every few seconds (heardClock), and nothing
+// but a sleep or a clock being set makes the two part.
+const maxClockJump = 5 * time.Second
 
-// nowLocked reads the clock. If the computer's clock has run well ahead of
-// the steady one, the computer slept (a steady clock stops in suspend on
-// most systems) or its clock was set forward. The bridge can't say it
-// listened through that time: the running stretch ends at the last time
-// known good, the clock moves up to the computer's, and a new stretch
-// starts. What was stamped before keeps its times, which is right after a
-// sleep; after a clock set forward by more than maxClockJump they stay as
-// wrong as the clock was. A clock set back changes nothing.
+// nowLocked reads the clock. If the computer's clock has gained on the
+// steady one since the last reading, the computer slept (a steady clock
+// stops in suspend on most systems) or its clock was set forward. The
+// bridge can't say it listened through that time: the running stretch ends
+// at the last time known good, the clock moves up by the gain, and a new
+// stretch starts. What was stamped before keeps its times, which is right
+// after a sleep; after a clock set forward they stay as wrong as the clock
+// was. A clock set back changes nothing here, and is the new mark to
+// measure the next gain from.
 func (h *heardBuffer) nowLocked() int64 {
 	if h.steady == nil {
 		h.last = max(h.last, time.Now().UnixMilli())
 		return h.last
 	}
-	now := h.steady().UnixMilli() + h.offset
+	steady := h.steady().UnixMilli()
+	now := steady + h.offset
 	if h.wall != nil {
-		if ahead := h.wall().UnixMilli() - now; ahead > maxClockJump.Milliseconds() {
+		lead := h.wall().UnixMilli() - steady
+		gain := lead - h.lead
+		if !h.leadSet {
+			gain, h.leadSet = 0, true
+		}
+		h.lead = lead
+		if gain > maxClockJump.Milliseconds() {
 			if s := h.open(); s != nil {
 				s.to, s.ended = max(h.last, s.from), true
 			}
-			h.offset += ahead
-			now += ahead
+			h.offset += gain
+			now += gain
 			h.last = now
 			h.beginLocked(now)
 			return now
