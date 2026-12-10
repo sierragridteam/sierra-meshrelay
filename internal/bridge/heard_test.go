@@ -114,8 +114,11 @@ func TestHeardRecordsSentAttachedOrNot(t *testing.T) {
 		p.SNR != -4 || p.RSSI != -96 || len(p.Hash) != 16 {
 		t.Fatalf("%+v", p)
 	}
-	if m.From > p.At || p.At > m.To || m.To > m.Now || p.At < before {
+	if m.From > p.At || p.At > m.To || m.To > m.Now || p.At < before-5 {
 		t.Fatalf("times: %+v", m)
+	}
+	if m.Node != h.node.PubkeyHex() || m.Seq == 0 || m.Boot == "" {
+		t.Fatalf("message doesn't say who heard or which it is: %+v", m)
 	}
 
 	// With a client attached the frame goes to it as before, and is still recorded.
@@ -219,6 +222,37 @@ func TestHeardWaitsForTheRelay(t *testing.T) {
 			t.Fatalf("record %d out of order: %+v", i, p)
 		}
 	}
+}
+
+// A relay that takes a message and never acknowledges it gets it again,
+// unchanged, on the next session: a write that succeeded isn't delivery.
+func TestUnacknowledgedHeardIsSentAgain(t *testing.T) {
+	h := start(t, setup{listen: listenBoth, tune: func(o *bridge.Options) {
+		fastHeard(o)
+		o.HeardAckTimeout = 100 * time.Millisecond
+	}})
+	h.relay.NoHeardAck.Store(true)
+	s := h.session()
+	h.ready(s)
+	_ = h.node.Push(rxFrame(0x01))
+	first := expectHeard(t, s)
+	_ = h.node.Push(rxFrame(0x02))
+	if st := h.bridge.Status(); st.HeardSent != 0 {
+		t.Fatalf("counted as sent before it was acknowledged: %+v", st)
+	}
+	_, _ = s.ExpectClosed() // the bridge gives up on a relay that doesn't answer
+	h.relay.NoHeardAck.Store(false)
+	s2 := h.session()
+	again := expectHeard(t, s2)
+	if again.Seq != first.Seq || again.Boot != first.Boot || again.From != first.From || again.To != first.To ||
+		len(again.Packets) != 1 || again.Packets[0] != first.Packets[0] {
+		t.Fatalf("first %+v\nagain %+v", first, again)
+	}
+	next := expectHeard(t, s2)
+	if next.Seq != first.Seq+1 || next.From != first.To || len(next.Packets) != 1 || next.Packets[0].Path != "02" {
+		t.Fatalf("next %+v", next)
+	}
+	h.waitFor("both acknowledged", func(st bridge.Status) bool { return st.HeardSent == 2 && st.HeardBuffered == 0 })
 }
 
 // A relay that stops asking gets nothing more, and what waited is forgotten.

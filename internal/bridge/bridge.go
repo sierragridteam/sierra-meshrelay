@@ -44,6 +44,7 @@ type Options struct {
 	OutQueue        int           // node→relay frame buffer (default 64)
 	HeardInterval   time.Duration // how often heard records are sent (default 5s)
 	HeardQuiet      time.Duration // a heard message is sent this often with nothing heard (default 60s)
+	HeardAckTimeout time.Duration // wait for the relay to acknowledge a heard message (default 45s)
 	Backoff         *Backoff      // relay reconnect policy (default DefaultBackoff)
 
 	// State persists what must survive a restart (a pause "until resumed").
@@ -73,6 +74,7 @@ func (o *Options) defaults() {
 	def(&o.HelloTimeout, 10*time.Second)
 	def(&o.HeardInterval, 5*time.Second)
 	def(&o.HeardQuiet, time.Minute)
+	def(&o.HeardAckTimeout, 45*time.Second)
 	if o.OutQueue == 0 {
 		o.OutQueue = 64
 	}
@@ -143,14 +145,15 @@ func New(opts Options) *Bridge {
 		relink:      make(chan struct{}, 1),
 		pause:       pauseState{changed: make(chan struct{})},
 		relayClass:  ClassRetry,
+		started:     time.Now(),
 	}
+	b.heard.clock, b.heard.boot = b.steady, newBoot()
 	b.loadState()
 	return b
 }
 
 // Run runs both links until ctx ends.
 func (b *Bridge) Run(ctx context.Context) error {
-	b.started = time.Now()
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() { defer wg.Done(); b.runNode(ctx) }()

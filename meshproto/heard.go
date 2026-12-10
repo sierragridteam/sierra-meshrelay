@@ -78,22 +78,37 @@ type HeardPacket struct {
 	Channel string `json:"channel,omitempty"`
 }
 
-// HeardMsg reports what the node's radio received over one stretch of
+// HeardMsg reports what a node's radio received over one stretch of
 // listening (bridge → relay). An empty Packets with From < To means the
 // bridge listened and heard nothing; a stretch no message covers means it
-// wasn't listening.
+// wasn't listening. The relay answers each with a HeardAck, and the bridge
+// sends a message again, unchanged but for Now, until it is acknowledged.
 type HeardMsg struct {
 	Type string `json:"type"`
+	// Boot names one run of the bridge and Seq counts its messages from 1,
+	// so the relay can tell a message sent again from a new one.
+	Boot string `json:"boot"`
+	Seq  uint64 `json:"seq"`
+	// Node is the pubkey of the node that heard: the one connected over the
+	// stretch, which may no longer be when the message is sent.
+	Node string `json:"node"`
 	// From and To bound the stretch, and Now is when the message was sent,
-	// all in Unix milliseconds by the bridge's clock (Now lets the relay
-	// correct for a wrong clock).
+	// all in Unix milliseconds by a clock of the bridge's that never steps
+	// (Now lets the relay correct for a wrong one).
 	From int64 `json:"from"`
 	To   int64 `json:"to"`
 	Now  int64 `json:"now"`
-	// Lost counts packets received in the stretch that aren't in Packets:
-	// the bridge's buffer was full.
+	// Lost counts packets received in the stretch so far that aren't in any
+	// message: the bridge's buffer was full.
 	Lost    int           `json:"lost,omitempty"`
 	Packets []HeardPacket `json:"packets,omitempty"`
+}
+
+// HeardAck acknowledges a HeardMsg (relay → bridge): the relay has it, or
+// has decided it can't use it. Either way the bridge drops it.
+type HeardAck struct {
+	Type string `json:"type"`
+	Seq  uint64 `json:"seq"`
 }
 
 // ParseHeard reduces a PushLogRxData frame to a HeardPacket (without At).

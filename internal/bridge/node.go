@@ -158,12 +158,12 @@ func (b *Bridge) serveLink(ctx context.Context, link nodelink.Link) linkResult {
 	}
 	b.log.Info("node connected", kv...)
 	b.setNode(node, link)
-	b.heard.start(time.Now())
+	b.heard.start(id.Pubkey)
 
 	for f := range frames {
 		b.fromNode(f)
 	}
-	b.heard.stop(time.Now())
+	b.heard.stop()
 	err = <-readErr
 	if ctx.Err() != nil {
 		return linkServed // shutting down
@@ -264,7 +264,6 @@ func (b *Bridge) fromNode(f []byte) {
 	b.framesFromNode.Add(1)
 	if len(f) > 0 && f[0] == meshproto.PushLogRxData {
 		if p, ok := meshproto.ParseHeard(f); ok {
-			p.At = time.Now().UnixMilli()
 			b.heard.add(p)
 		}
 	}

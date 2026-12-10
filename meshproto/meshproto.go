@@ -109,6 +109,7 @@ const (
 	TypeGatewayStatus   = "gateway_status"
 	TypeLog             = "log"
 	TypeHeard           = "heard"
+	TypeHeardAck        = "heard_ack"
 )
 
 // Envelope is the part every control message shares. Decode into it to route

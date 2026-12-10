@@ -72,3 +72,58 @@ func TestLocalListening(t *testing.T) {
 		t.Fatalf("metrics %+v", m)
 	}
 }
+
+func (l *listener) counts() (packets, spans int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.heard), l.spans
+}
+
+// TestLocalHeardTailAfterNodeGoes: a packet heard just before the node link
+// drops, or the host pauses, is sent after the relay has learned the node is
+// gone. It is still that node's: the relay takes it, and only then does the
+// bridge count it as reported.
+func TestLocalHeardTailAfterNodeGoes(t *testing.T) {
+	for name, goAway := range map[string]func(b *bridge.Bridge, n nodeDropper){
+		"link drops":  func(_ *bridge.Bridge, n nodeDropper) { n.DropConn() },
+		"host pauses": func(b *bridge.Bridge, _ nodeDropper) { b.Pause(time.Now().Add(time.Hour)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			lr := startRelay(t, func(c *relay.Config) { c.Listen = []string{relay.ListenHeard} })
+			l := &listener{}
+			lr.relay.SetListener(l)
+			tok := lr.createGateway("cabin")
+			node := startNode(t, "Cabin Node")
+			// A slow tick: the packet is still in the bridge when the node goes.
+			b, _ := startBridge(t, lr, "cabin", tok, node, func(o *bridge.Options) { o.HeardInterval = 400 * time.Millisecond })
+			lr.waitGateway("cabin", "listening", func(d gatewayDetail) bool { return connected(d) && b.Status().SharesHeard })
+			rx := append([]byte{meshproto.PushLogRxData, 0x10, 0xB0, 0x09, 0x00}, "dm payload"...)
+			if err := node.Push(rx); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for b.Status().HeardBuffered != 1 {
+				if time.Now().After(deadline) {
+					t.Fatal("the packet never reached the bridge")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			goAway(b, node)
+			lr.waitGateway("cabin", "node gone", func(d gatewayDetail) bool { return !connected(d) })
+			deadline = time.Now().Add(5 * time.Second)
+			for {
+				packets, _ := l.counts()
+				st := b.Status()
+				if packets == 1 && st.HeardSent == 1 && st.HeardBuffered == 0 {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("listener has %d packets; bridge sent %d, holds %d", packets, st.HeardSent, st.HeardBuffered)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
+	}
+}
+
+type nodeDropper interface{ DropConn() }

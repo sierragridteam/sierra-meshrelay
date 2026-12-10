@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/dpup/prefab/logging"
@@ -54,15 +55,21 @@ type Push struct {
 // Heard is what one node's radio received over a stretch of listening.
 type Heard struct {
 	Gateway string
-	Pubkey  string // the node's key: the gateway's pinned one
+	Pubkey  string // the node that heard: the gateway's pinned one
+	// Boot names the run of the bridge that reported it. Within one run
+	// consecutive stretches of unbroken listening meet end to end; a new run
+	// starts a new stretch.
+	Boot string
 	// From and To bound the stretch, by the relay's clock: the bridge's
-	// times shifted by the difference between its clock and the relay's
-	// when the message arrived. Packets' times (HeardPacket.At, Unix ms)
-	// are shifted the same way. Skew is that shift.
+	// times moved by Skew, the relay's estimate of how far the bridge's
+	// clock is from its own. Packets' times (HeardPacket.At, Unix ms) are
+	// moved the same way. The estimate is kept for a bridge run and changes
+	// rarely; when it does, a stretch may overlap the one before or leave a
+	// gap of the change.
 	From, To time.Time
 	Skew     time.Duration
-	// Lost counts packets received in the stretch that the bridge had no
-	// room to keep.
+	// Lost counts packets received in the stretch that aren't in Packets:
+	// the bridge had no room to keep them, or the relay couldn't use them.
 	Lost    int
 	Packets []HeardPacket
 }
@@ -99,7 +106,10 @@ func (r *Relay) listenFor(s *bridgeSession, h *helloMsg) []string {
 // while the node that is connected is that one. "" otherwise: what an
 // unpinned or mismatching node sends is nobody's.
 func radioLocked(g *gwState) string {
-	if g.pinned == "" || g.mismatch != "" || g.node.State != NodeConnected || g.node.Pubkey != g.pinned {
+	if g.pinned == "" || g.mismatch != "" || g.node.State != NodeConnected {
+		return ""
+	}
+	if pk, ok := meshproto.NormalizePubkey(g.node.Pubkey); !ok || pk != g.pinned {
 		return ""
 	}
 	return g.pinned
@@ -121,58 +131,118 @@ func (r *Relay) pushLocked(g *gwState, b *bridgeSession, frame []byte) *Push {
 	return p
 }
 
-// maxHeardSkew is the most a bridge's clock is corrected by. Past it the
-// times can't be trusted and the message is dropped.
-const maxHeardSkew = 24 * time.Hour
+// heardState is one gateway's bridge's progress through its heard messages.
+type heardState struct {
+	boot string // the bridge run the rest is about
+	seq  uint64 // the last message taken
+	// skew is the bridge clock's distance from the relay's, as estimated
+	// for this run. A bridge's clock for these never steps, so one estimate
+	// serves a whole run and its windows stay end to end.
+	skew    time.Duration
+	skewSet bool
+	dropped int // messages dropped this run, for the log
+}
 
-// maxHeardStretch is the longest stretch one message may claim: a bridge
-// that was away from the relay reports what it kept, which is hours at most.
+// Skew estimates. A message's arrival minus its send time is the clock
+// difference plus the time it took to arrive, so the smallest seen is the
+// best. It is lowered when a message shows it too high by skewLower, and
+// reset when one shows the clocks have drifted apart by skewReset.
+const (
+	skewLower = 250 * time.Millisecond
+	skewReset = 5 * time.Second
+)
+
+func (h *heardState) estimate(seen time.Duration) time.Duration {
+	if !h.skewSet || seen < h.skew-skewLower || seen > h.skew+skewReset {
+		h.skew, h.skewSet = seen, true
+	}
+	return h.skew
+}
+
+// maxHeardStretch is the longest stretch one message may claim. A bridge
+// that was away from the relay reports what it kept, which is hours at most;
+// a longer claim is cut to this.
 const maxHeardStretch = 7 * 24 * time.Hour
 
+// bridgeHeard takes a heard message. Whatever becomes of it, a message that
+// parses is acknowledged, so the bridge moves on: one the relay can't use
+// would be no more usable sent again.
 func (r *Relay) bridgeHeard(s *bridgeSession, data []byte) {
 	if !s.heard {
 		return
 	}
 	var m heardMsg
-	if json.Unmarshal(data, &m) != nil {
+	if json.Unmarshal(data, &m) != nil || m.Seq == 0 || m.Boot == "" || len(m.Boot) > 64 {
+		// Acknowledged if it says which it is, or the bridge would send it
+		// for ever.
+		var which struct {
+			Seq uint64 `json:"seq"`
+		}
+		if json.Unmarshal(data, &which) == nil && which.Seq != 0 {
+			s.conn.sendJSON(meshproto.HeardAck{Type: meshproto.TypeHeardAck, Seq: which.Seq})
+		}
+		logging.Warnw(r.ctx, "heard message unreadable", "gateway", s.gateway, "bytes", len(data))
 		return
 	}
+	defer s.conn.sendJSON(meshproto.HeardAck{Type: meshproto.TypeHeardAck, Seq: m.Seq})
+
 	now := r.now()
 	r.mu.Lock()
-	var pubkey string
-	if g := r.gws[s.gateway]; g != nil && g.bridge == s {
-		pubkey = radioLocked(g)
+	g := r.gws[s.gateway]
+	if g == nil || g.bridge != s {
+		r.mu.Unlock()
+		return
 	}
-	l := r.listener
+	st := &g.heard
+	if st.boot != m.Boot {
+		*st = heardState{boot: m.Boot}
+	}
+	if m.Seq <= st.seq {
+		r.mu.Unlock()
+		return // sent again: the relay already has it
+	}
+	st.seq = m.Seq
+	l, pinned := r.listener, g.pinned
+	node, okNode := meshproto.NormalizePubkey(m.Node)
+	var h Heard
+	why := ""
+	switch {
+	case l == nil:
+		r.mu.Unlock()
+		return
+	case !okNode || pinned == "" || node != pinned:
+		// Heard by a node that isn't this gateway's: nobody's.
+		why = "not the gateway's node"
+	default:
+		var ok bool
+		if h, ok = heardFrom(m, now, st); !ok {
+			why = "times don't hold together"
+		}
+	}
+	if why != "" {
+		st.dropped++
+		n := st.dropped
+		r.mu.Unlock()
+		if n == 1 || n%100 == 0 { // a bridge stuck this way sends one a minute
+			logging.Warnw(r.ctx, "dropped a heard message", "gateway", s.gateway, "why", why,
+				"packets", len(m.Packets), "dropped_this_run", n)
+		}
+		return
+	}
 	r.mu.Unlock()
-	if l == nil {
-		return
-	}
-	h, ok := heardFrom(m, now)
-	if !ok || pubkey == "" {
-		// A stretch reported after the node changed or went can't be pinned
-		// on a radio; nothing is said about it, which reads as not listening.
-		logging.Warnw(r.ctx, "dropped a heard message", "gateway", s.gateway, "well_formed", ok, "packets", len(m.Packets))
-		return
-	}
-	h.Gateway, h.Pubkey = s.gateway, pubkey
+	h.Gateway, h.Pubkey, h.Boot = s.gateway, pinned, m.Boot
 	r.m.heardPackets.Add(int64(len(h.Packets)))
 	l.Heard(h)
 }
 
 // heardFrom checks a heard message and moves its times to the relay's clock.
-func heardFrom(m heardMsg, now time.Time) (Heard, bool) {
-	skew := now.Sub(time.UnixMilli(m.Now))
-	if m.Now == 0 || skew.Abs() > maxHeardSkew {
+func heardFrom(m heardMsg, now time.Time, st *heardState) (Heard, bool) {
+	if m.Now <= 0 || m.From <= 0 || m.From > m.To || m.To > m.Now || m.Lost < 0 ||
+		len(m.Packets) > meshproto.MaxHeardPackets {
 		return Heard{}, false
 	}
-	if skew.Abs() < 2*time.Second {
-		skew = 0 // a clock this close is right; the rest is the network
-	}
-	if m.From > m.To || m.To > m.Now || m.Now-m.From > maxHeardStretch.Milliseconds() ||
-		m.Lost < 0 || len(m.Packets) > meshproto.MaxHeardPackets {
-		return Heard{}, false
-	}
+	skew := st.estimate(now.Sub(time.UnixMilli(m.Now)))
+	m.From = max(m.From, m.To-maxHeardStretch.Milliseconds())
 	h := Heard{From: time.UnixMilli(m.From).Add(skew), To: time.UnixMilli(m.To).Add(skew), Skew: skew, Lost: m.Lost}
 	for _, p := range m.Packets {
 		if !validHeard(p) || p.At < m.From || p.At > m.To {
@@ -188,16 +258,19 @@ func heardFrom(m heardMsg, now time.Time) (Heard, bool) {
 func validHeard(p HeardPacket) bool {
 	isHex := func(s string, n int) bool {
 		b, err := hex.DecodeString(s)
-		return err == nil && len(b) == n
+		return err == nil && len(b) == n && s == strings.ToLower(s)
 	}
+	channel := p.Kind == meshproto.PayloadGroupText || p.Kind == meshproto.PayloadGroupData
 	switch {
 	case !isHex(p.Hash, 8), p.Route < 0 || p.Route > 3, p.Kind < 0 || p.Kind > 15:
 		return false
-	case p.Hops < 0 || p.Hops > 63, p.Hops > 0 && (p.HashSize < 1 || p.HashSize > 3):
+	case p.Hops < 0 || p.Hops > 63, p.Hops == 0 && (p.Path != "" || p.HashSize != 0):
 		return false
-	case p.Hops == 0 && p.Path != "", p.Hops > 0 && !isHex(p.Path, p.Hops*p.HashSize):
+	case p.Hops > 0 && (p.HashSize < 1 || p.HashSize > 3 || p.Hops*p.HashSize > 64 || !isHex(p.Path, p.Hops*p.HashSize)):
 		return false
-	case p.Channel != "" && !isHex(p.Channel, 1), p.SNR < -40 || p.SNR > 40, p.RSSI < -200 || p.RSSI > 50:
+	case channel != (p.Channel != ""), channel && !isHex(p.Channel, 1):
+		return false
+	case p.SNR < -40 || p.SNR > 40, p.RSSI < -200 || p.RSSI > 50:
 		return false
 	}
 	return true

@@ -202,16 +202,20 @@ A node's radio hears the mesh all the time, and some answers arrive when nobody 
 - **`heard`**: the bridge reduces each `PUSH_CODE_LOG_RX_DATA` (`0x88`) frame to a record, on the host's machine, and sends records in `heard` messages, whether or not a client is attached. The frame itself is never forwarded for this. A host turns it off with `host.share_heard = false`; the bridge then doesn't offer it.
 
 ```json
-{ "type": "heard", "from": 1765400000000, "to": 1765400005000, "now": 1765400005010, "lost": 2,
+{ "type": "heard", "boot": "5f1c09a2d47be310", "seq": 412, "node": "a1b2…64 hex",
+  "from": 1765400000000, "to": 1765400005000, "now": 1765400005010, "lost": 2,
   "packets": [ { "t": 1765400001200, "hash": "6caca94c6595976e", "route": 1, "kind": 5, "hops": 2,
                  "hash_size": 1, "path": "aabb", "snr": -4.5, "rssi": -97, "channel": "a1" } ] }
+{ "type": "heard_ack", "seq": 412 }
 ```
 
 | Field | Meaning |
 |---|---|
-| `from`, `to` | The stretch of listening this message covers, Unix ms by the bridge's clock. Messages of one stretch follow each other without a gap (`from` equals the last `to`). A stretch is one unbroken node link: it ends when the link drops or the host pauses. |
+| `boot`, `seq` | `boot` names one run of the bridge; `seq` counts its heard messages from 1. The relay answers every heard message it can read with `heard_ack` carrying its `seq`. |
+| `node` | The pubkey of the node that heard: the one connected over the stretch. It may be gone, or replaced, by the time the message is sent. |
+| `from`, `to` | The stretch of listening this message covers, Unix ms by the bridge's clock. Messages of one stretch follow each other without a gap (`from` equals the last `to`). A stretch is one unbroken link to one node: it ends when the link drops or the host pauses. |
 | `now` | When the bridge sent the message. The relay uses it to correct a wrong bridge clock. |
-| `lost` | Packets received in the stretch that the bridge had no room to keep. Omitted when none. |
+| `lost` | Packets received in the stretch so far that are in no message: the bridge had no room to keep them. Omitted when none. |
 | `t` | When the bridge read the packet from the node. |
 | `hash` | The firmware's packet hash, 16 hex characters: the first 8 bytes of SHA-256 over the payload type and payload (for a trace, the path length too). The same for every copy of a packet. |
 | `route`, `kind` | The packet header's route type (0 to 3) and payload type. |
@@ -222,9 +226,12 @@ A node's radio hears the mesh all the time, and some answers arrive when nobody 
 Rules:
 - **A record holds nothing of the payload.** No text, no ciphertext, and for a direct message neither the source nor the destination hash. Verified against MeshCore v1.19.0 `Packet.cpp` (`writeTo`, `calculatePacketHash`) and `docs/packet_format.md`.
 - A message carries at most 24 records. The bridge sends what it has every 5 s, and a message with no records once a minute, so that a quiet radio isn't mistaken for a bridge that wasn't listening. **Time no message covers is time the bridge wasn't listening**, and must be read as unknown, never as "heard nothing".
+- **Acknowledged, one at a time.** The bridge sends one heard message and waits for its `heard_ack` before the next; a write that succeeded isn't delivery. Until then it sends the same message again, unchanged but for `now`: after 45 s without an answer it ends the session and resends on the next. The relay takes a `seq` it has already taken (same `boot`) by acknowledging it again and nothing more, so a message is handed on once. A relay restart forgets what it took, so whoever stores the records must tolerate one repeat.
+- The relay acknowledges a message it can't use as well (wrong node, times that don't hold together): it would be no more usable sent again.
+- **The bridge's clock for these never steps.** It is the wall clock when the bridge started plus the time it has run, and every `t`, `from`, `to` and `now` is read from it in order, so `from` ≤ `t` ≤ `to` ≤ `now` always holds. It can be wrong by any amount; the relay corrects it from `now`.
 - While the relay is unreachable the bridge keeps up to 4,096 records and 64 stretches in memory and sends them when it returns. A bridge restart loses them.
 - The bridge keeps nothing until a relay has asked, and forgets what it kept when a relay stops asking.
-- The relay accepts `heard` only on a session it asked, attributes it to the gateway's pinned node only while that node is the one connected, and drops a message whose times don't hold together.
+- The relay accepts `heard` only on a session it asked, and only for the gateway's pinned node (`node`), whether or not that node is still connected.
 
 ### `relink` (relay → bridge)
 

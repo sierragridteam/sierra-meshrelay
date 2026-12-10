@@ -280,6 +280,10 @@ type gwState struct {
 	// the admin API. They are the lease gate, so they must never be stale-open.
 	pinned   string
 	mismatch string
+	// heard is where the gateway's bridge has got to with its heard messages.
+	// It outlives the session: a bridge sends an unacknowledged one again
+	// after it reconnects.
+	heard heardState
 }
 
 type metrics struct {

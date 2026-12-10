@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -53,6 +54,17 @@ func (b *fakeBridge) sendJSON(v any) {
 	b.wmu.Lock()
 	defer b.wmu.Unlock()
 	require.NoError(b.t, b.ws.WriteJSON(v))
+}
+
+// heardMsgFor builds a heard message from a bridge whose clock reads nowMS.
+func heardJSON(seq int, node string, nowMS int64, packets ...any) map[string]any {
+	return map[string]any{"type": "heard", "boot": "run-1", "seq": seq, "node": node,
+		"from": nowMS - 1000, "to": nowMS, "now": nowMS, "packets": packets}
+}
+
+func (b *fakeBridge) expectAck(seq int) {
+	b.t.Helper()
+	require.EqualValues(b.t, seq, b.expect("heard_ack")["seq"])
 }
 
 var telemetryPush = []byte{meshproto.PushBinaryResponse, 0, 0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 1, 116, 0x01, 0x9A}
@@ -137,10 +149,9 @@ func TestPushesNotTaken(t *testing.T) {
 	b2, _ := h.listeningBridge("gw-b", tok, pubkeyA, ListenHeard, ListenPushes)
 	b2.send(telemetryPush)
 	now := time.Now().UnixMilli()
-	b2.sendJSON(map[string]any{"type": "heard", "from": now - 1000, "to": now, "now": now})
-	b.sendJSON(map[string]any{"type": "stats"}) // a round trip, so the above were read
-
-	time.Sleep(150 * time.Millisecond)
+	b2.sendJSON(heardJSON(1, pubkeyA, now)) // heard by a node that isn't gw-b's
+	b2.expectAck(1)                         // taken off the bridge's hands all the same
+	time.Sleep(100 * time.Millisecond)      // nothing to wait on for a push that isn't taken
 	np, nh := l.counts()
 	assert.Zero(t, np)
 	assert.Zero(t, nh)
@@ -158,8 +169,10 @@ func TestHeardReachesTheListenerOnTheRelaysClock(t *testing.T) {
 		"hash_size": 1, "path": "aabb", "snr": -4.5, "rssi": -97, "channel": "a1"}
 	bad := map[string]any{"t": now - 400, "hash": "xyz", "route": 1, "kind": 5, "hops": 0, "snr": 1, "rssi": -90}
 	outside := map[string]any{"t": now - 5000, "hash": "0123456789abcdef", "route": 1, "kind": 2, "hops": 0, "snr": 1, "rssi": -90}
-	b.sendJSON(map[string]any{"type": "heard", "from": now - 1000, "to": now, "now": now, "lost": 3,
-		"packets": []any{good, bad, outside}})
+	m := heardJSON(1, pubkeyA, now, good, bad, outside)
+	m["lost"] = 3
+	b.sendJSON(m)
+	b.expectAck(1)
 	eventually(t, 2*time.Second, func() bool { _, n := l.counts(); return n == 1 }, "no heard")
 	got := l.heard[0]
 	assert.Equal(t, "gw-a", got.Gateway)
@@ -179,21 +192,26 @@ func TestHeardMessagesRefused(t *testing.T) {
 	now := time.UnixMilli(1_765_400_000_000)
 	ms := now.UnixMilli()
 	ok := heardMsg{From: ms - 1000, To: ms, Now: ms}
-	_, good := heardFrom(ok, now)
+	_, good := heardFrom(ok, now, &heardState{})
 	require.True(t, good)
 	for name, m := range map[string]heardMsg{
-		"ends before it starts": {From: ms, To: ms - 1, Now: ms},
-		"ends in the future":    {From: ms - 1000, To: ms + 1, Now: ms},
-		"no send time":          {From: ms - 1000, To: ms},
-		"clock a week out":      {From: ms - 1000 - 7*86400_000, To: ms - 7*86400_000, Now: ms - 7*86400_000},
-		"a month long":          {From: ms - 30*86400_000, To: ms, Now: ms},
-		"negative lost":         {From: ms - 1000, To: ms, Now: ms, Lost: -1},
-		"too many records":      {From: ms - 1000, To: ms, Now: ms, Packets: make([]HeardPacket, meshproto.MaxHeardPackets+1)},
+		"ends before it starts":  {From: ms, To: ms - 1, Now: ms},
+		"ends after it was sent": {From: ms - 1000, To: ms + 1, Now: ms},
+		"no send time":           {From: ms - 1000, To: ms},
+		"negative lost":          {From: ms - 1000, To: ms, Now: ms, Lost: -1},
+		"too many records":       {From: ms - 1000, To: ms, Now: ms, Packets: make([]HeardPacket, meshproto.MaxHeardPackets+1)},
 	} {
-		if _, ok := heardFrom(m, now); ok {
+		if _, ok := heardFrom(m, now, &heardState{}); ok {
 			t.Errorf("%s: accepted", name)
 		}
 	}
+	// A bridge whose clock is years out is corrected, not refused, and a
+	// stretch claimed longer than a bridge can keep is cut.
+	old := ms - 5*365*86400_000
+	h, good := heardFrom(heardMsg{From: old - 30*86400_000, To: old, Now: old}, now, &heardState{})
+	require.True(t, good)
+	assert.Equal(t, now, h.To)
+	assert.Equal(t, maxHeardStretch, h.To.Sub(h.From))
 	for name, p := range map[string]HeardPacket{
 		"path without hops":  {Hash: "0123456789abcdef", Route: 1, Kind: 5, Path: "aa"},
 		"path of wrong size": {Hash: "0123456789abcdef", Route: 1, Kind: 5, Hops: 2, HashSize: 2, Path: "aabb"},
@@ -201,6 +219,11 @@ func TestHeardMessagesRefused(t *testing.T) {
 		"short hash":         {Hash: "0123", Route: 1, Kind: 5},
 		"route 4":            {Hash: "0123456789abcdef", Route: 4, Kind: 5},
 		"long channel":       {Hash: "0123456789abcdef", Route: 1, Kind: 5, Channel: "a1b2"},
+		"channel on a DM":    {Hash: "0123456789abcdef", Route: 1, Kind: 2, Channel: "a1"},
+		"channel missing":    {Hash: "0123456789abcdef", Route: 1, Kind: 5},
+		"upper-case hash":    {Hash: "0123456789ABCDEF", Route: 1, Kind: 2},
+		"size without hops":  {Hash: "0123456789abcdef", Route: 1, Kind: 2, HashSize: 2},
+		"path over 64 bytes": {Hash: "0123456789abcdef", Route: 1, Kind: 2, Hops: 63, HashSize: 3, Path: strings.Repeat("ab", 189)},
 	} {
 		if validHeard(p) {
 			t.Errorf("%s: accepted", name)
@@ -215,8 +238,122 @@ func TestHeardIgnoredWhenNotAsked(t *testing.T) {
 	h.relay.SetListener(l)
 	b, _ := h.listeningBridge("gw-a", h.createGateway("gw-a"), pubkeyA, ListenHeard)
 	now := time.Now().UnixMilli()
-	b.sendJSON(map[string]any{"type": "heard", "from": now - 1000, "to": now, "now": now})
-	time.Sleep(100 * time.Millisecond)
+	b.sendJSON(heardJSON(1, pubkeyA, now))
+	b.sendJSON(map[string]any{"type": "error", "code": "marker"})
+	eventually(t, 2*time.Second, func() bool { return strings.Contains(h.logs.String(), "marker") }, "not read")
 	_, n := l.counts()
 	assert.Zero(t, n)
+	select {
+	case m := <-b.controls:
+		t.Fatalf("answered a message it never asked for: %v", m)
+	default:
+	}
+}
+
+// The end of a stretch arrives after the node has gone (the link dropped,
+// or the host paused): it is still that node's, and is taken.
+func TestHeardTakenAfterTheNodeHasGone(t *testing.T) {
+	h := newHarness(t, Config{Listen: []string{ListenHeard}})
+	l := &recListener{}
+	h.relay.SetListener(l)
+	b, _ := h.listeningBridge("gw-a", h.createGateway("gw-a"), pubkeyA, ListenHeard)
+	for seq, state := range []string{"disconnected", "paused"} {
+		b.sendJSON(map[string]any{"type": "node_status", "state": state})
+		b.sendJSON(heardJSON(seq+1, pubkeyA, time.Now().UnixMilli(),
+			map[string]any{"t": time.Now().UnixMilli() - 5, "hash": "0123456789abcdef", "route": 1, "kind": 2, "hops": 0, "snr": 1, "rssi": -90}))
+		b.expectAck(seq + 1)
+	}
+	_, n := l.counts()
+	require.Equal(t, 2, n)
+	assert.Len(t, l.heard[1].Packets, 1)
+	assert.Equal(t, pubkeyA, l.heard[1].Pubkey)
+}
+
+// A message sent again (its acknowledgement was lost) is acknowledged again
+// and not handed over twice, also on a new session. A new bridge run starts over.
+func TestHeardSentAgainIsTakenOnce(t *testing.T) {
+	h := newHarness(t, Config{Listen: []string{ListenHeard}})
+	l := &recListener{}
+	h.relay.SetListener(l)
+	tok := h.createGateway("gw-a")
+	b, _ := h.listeningBridge("gw-a", tok, pubkeyA, ListenHeard)
+	now := time.Now().UnixMilli()
+	b.sendJSON(heardJSON(1, pubkeyA, now))
+	b.expectAck(1)
+	b.sendJSON(heardJSON(1, pubkeyA, now))
+	b.expectAck(1)
+	b.ws.Close()
+	b2, _ := h.listeningBridge("gw-a", tok, pubkeyA, ListenHeard)
+	b2.sendJSON(heardJSON(1, pubkeyA, now))
+	b2.expectAck(1)
+	b2.sendJSON(heardJSON(2, pubkeyA, now+1000))
+	b2.expectAck(2)
+	_, n := l.counts()
+	assert.Equal(t, 2, n)
+
+	restarted := heardJSON(1, pubkeyA, now+2000)
+	restarted["boot"] = "run-2"
+	b2.sendJSON(restarted)
+	b2.expectAck(1)
+	_, n = l.counts()
+	assert.Equal(t, 3, n)
+	assert.Equal(t, "run-2", l.heard[2].Boot)
+}
+
+// A message with a field of the wrong type is dropped, and acknowledged so
+// the bridge doesn't send it for ever.
+func TestUnreadableHeardIsAcknowledged(t *testing.T) {
+	h := newHarness(t, Config{Listen: []string{ListenHeard}})
+	l := &recListener{}
+	h.relay.SetListener(l)
+	b, _ := h.listeningBridge("gw-a", h.createGateway("gw-a"), pubkeyA, ListenHeard)
+	m := heardJSON(7, pubkeyA, time.Now().UnixMilli(), map[string]any{"t": "yesterday"})
+	b.sendJSON(m)
+	b.expectAck(7)
+	_, n := l.counts()
+	assert.Zero(t, n)
+	// And it didn't count as taken: the real seq 7 still is.
+	b.sendJSON(heardJSON(7, pubkeyA, time.Now().UnixMilli()))
+	b.expectAck(7)
+	_, n = l.counts()
+	assert.Equal(t, 1, n)
+}
+
+// A bridge that reports its node's key in upper case is still that node.
+func TestListeningWithAnUpperCaseKey(t *testing.T) {
+	h := newHarness(t, Config{Listen: []string{ListenHeard, ListenPushes}})
+	l := &recListener{}
+	h.relay.SetListener(l)
+	b, _ := h.listeningBridge("gw-a", h.createGateway("gw-a"), strings.ToUpper(pubkeyA), ListenHeard, ListenPushes)
+	b.send(telemetryPush)
+	b.sendJSON(heardJSON(1, strings.ToUpper(pubkeyA), time.Now().UnixMilli()))
+	b.expectAck(1)
+	np, nh := l.counts()
+	assert.Equal(t, 1, np)
+	assert.Equal(t, 1, nh)
+	assert.Equal(t, pubkeyA, l.pushes[0].Pubkey)
+}
+
+// One estimate of the bridge's clock serves a run, so stretches that met end
+// to end at the bridge still do, however long each message took to arrive.
+func TestHeardWindowsStayEndToEnd(t *testing.T) {
+	st := &heardState{}
+	relay := time.UnixMilli(1_765_400_000_000)
+	bridge := relay.UnixMilli() - 10_000 // ten seconds behind
+	var last time.Time
+	for i, delay := range []int64{120, 40, 900, 200, 4000, 60} {
+		sent := bridge + int64(i)*5000
+		m := heardMsg{From: sent - 5000, To: sent, Now: sent}
+		h, ok := heardFrom(m, time.UnixMilli(sent+10_000+delay), st)
+		require.True(t, ok)
+		if i > 0 {
+			assert.Equal(t, last, h.From, "message %d", i)
+		}
+		last = h.To
+	}
+	assert.EqualValues(t, 10_120, st.skew.Milliseconds(), "arrival times that differ by less than a quarter second leave it be")
+	// The clocks drifting apart for real is followed.
+	sent := bridge + 100_000
+	h, _ := heardFrom(heardMsg{From: sent - 5000, To: sent, Now: sent}, time.UnixMilli(sent+10_000+8000), st)
+	assert.EqualValues(t, 18_000, h.Skew.Milliseconds())
 }

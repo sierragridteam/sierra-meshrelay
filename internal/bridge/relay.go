@@ -27,6 +27,7 @@ type session struct {
 
 	// What the relay asked for and this bridge offers (welcome.listen).
 	pushes, heard bool
+	heardAcks     chan uint64 // heard_ack seqs, for heardLoop
 
 	mu     sync.Mutex
 	leases map[string]string // lease id → client name
@@ -145,7 +146,8 @@ func (b *Bridge) relaySession(ctx context.Context) (res SessionResult) {
 
 	ioCtx, cancelIO := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelIO()
-	s := &session{conn: conn, ioCtx: ioCtx, out: make(chan []byte, b.opts.OutQueue), done: make(chan struct{}), leases: map[string]string{}}
+	s := &session{conn: conn, ioCtx: ioCtx, out: make(chan []byte, b.opts.OutQueue), done: make(chan struct{}), leases: map[string]string{},
+		heardAcks: make(chan uint64, 8)}
 	b.agreed(s, welcome.Listen)
 	sctx, cancel := context.WithCancelCause(ctx)
 	b.mu.Lock()
@@ -274,6 +276,14 @@ func (b *Bridge) handleControl(s *session, data []byte) {
 			delete(s.leases, m.Lease)
 			s.mu.Unlock()
 			b.log.Info("client detached", "lease", m.Lease, "client", client)
+		}
+	case meshproto.TypeHeardAck:
+		var m meshproto.HeardAck
+		if json.Unmarshal(data, &m) == nil {
+			select {
+			case s.heardAcks <- m.Seq:
+			default:
+			}
 		}
 	case meshproto.TypeRelink:
 		b.Relink()
