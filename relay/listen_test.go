@@ -424,9 +424,16 @@ func TestHeardNotHandedOverTwiceAcrossSessions(t *testing.T) {
 	b.sendJSON(map[string]any{"type": "error", "code": "second-read"})
 	eventually(t, 2*time.Second, func() bool { return strings.Contains(h.logs.String(), "second-read") }, "not read")
 	close(release)
-	// Taken once; sent again afterwards it is acknowledged as had.
-	b.sendJSON(heardJSON(1, pubkeyA, now))
-	b.expectAck(1)
+	// Taken once; sent again once that is done, it is acknowledged as had.
+	eventually(t, 3*time.Second, func() bool {
+		b.sendJSON(heardJSON(1, pubkeyA, now))
+		select {
+		case m := <-b.controls:
+			return m["type"] == "heard_ack" && m["seq"] == float64(1)
+		case <-time.After(50 * time.Millisecond):
+			return false
+		}
+	}, "never acknowledged")
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	assert.Equal(t, 1, calls)
