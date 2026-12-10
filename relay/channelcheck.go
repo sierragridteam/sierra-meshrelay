@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/dpup/prefab/logging"
@@ -32,6 +33,13 @@ type ChannelCheckRequest struct {
 	// a removal is owed before anything is on the node. An error from it
 	// stops the check with nothing written or sent.
 	WillAdd func(slot int) error
+	// DidAdd, if set, is called once the node has answered the channel
+	// write with OK and before the message is sent, so the caller can record
+	// durably that the channel in that slot is ours: a process that dies
+	// later in the send must not come back unsure of it. If it returns an
+	// error nothing is sent, the slot is written back to empty, and the
+	// check fails with that error.
+	DidAdd func(slot int) error
 	// KeepChannel leaves a channel this call writes on the node instead of
 	// taking it off after the send (see SendChannelCheck for what each
 	// costs the host). WillAdd is called all the same, and the result has
@@ -168,6 +176,17 @@ func (r *Relay) SendChannelCheck(ctx context.Context, req ChannelCheckRequest) (
 				return err
 			}
 			res.Slot, res.SlotKnown, res.ChannelAdded = idx, true, added
+			if added && req.DidAdd != nil {
+				if err := req.DidAdd(idx); err != nil {
+					if cerr := s.ClearChannel(ctx, idx); cerr != nil {
+						logging.Warnw(r.ctx, "Channel check: the check channel could not be taken off the node again; a removal is owed",
+							"gateway", req.Gateway, "slot", idx, "channel", req.Channel, "error", cerr)
+					} else {
+						res.ChannelLeft = false
+					}
+					return fmt.Errorf("relay: recording the channel write: %w", err)
+				}
+			}
 			// Stamped after the channel work, which can take a walk over 40
 			// slots, and just before the command.
 			at := now().Truncate(time.Second)

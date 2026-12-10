@@ -401,3 +401,46 @@ func TestRemoveChannelLeavesAnUnconfirmedChannel(t *testing.T) {
 		t.Fatalf("removal past the last slot: %+v %v", rm, err)
 	}
 }
+
+// DidAdd is called after the node answered the write and before the send;
+// if it fails the slot is emptied again and nothing goes out.
+func TestChannelCheckDidAdd(t *testing.T) {
+	lr, mesh, req := checkNode(t, "Cabin Node")
+	var order []string
+	req.WillAdd = func(int) error { order = append(order, "will"); return nil }
+	req.DidAdd = func(slot int) error {
+		if name, _ := mesh.ChannelAt(slot); name != "#sierra-test" {
+			t.Errorf("DidAdd before the channel is on the node: slot %d holds %q", slot, name)
+		}
+		for _, cmd := range mesh.ChannelCommands() {
+			if cmd[0] == 3 {
+				t.Error("DidAdd after the send")
+			}
+		}
+		order = append(order, "did")
+		return nil
+	}
+	c, err := lr.relay.SendChannelCheck(context.Background(), req)
+	if err != nil || c.Hash != vectorHash || len(order) != 2 || order[1] != "did" {
+		t.Fatalf("check %+v %v, order %v", c, err, order)
+	}
+
+	req.Text = "sierra check 00000002"
+	req.DidAdd = func(int) error { return errors.New("database is locked") }
+	c, err = lr.relay.SendChannelCheck(context.Background(), req)
+	if err == nil || c.Hash != "" || c.MaybeSent || c.ChannelLeft {
+		t.Fatalf("check %+v %v", c, err)
+	}
+	if name, _ := mesh.ChannelAt(c.Slot); name != "" {
+		t.Fatalf("slot %d holds %q after a failed DidAdd", c.Slot, name)
+	}
+	sends := 0
+	for _, cmd := range mesh.ChannelCommands() {
+		if cmd[0] == 3 {
+			sends++
+		}
+	}
+	if sends != 1 {
+		t.Fatalf("%d sends: the second check went out", sends)
+	}
+}
