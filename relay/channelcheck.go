@@ -108,8 +108,8 @@ var ErrNoFreeChannel = meshops.ErrNoFreeChannel
 //     firmware answers every channel write by deleting and rewriting the
 //     node's whole channel file: a node that resets in the middle of one
 //     can lose its host's channels.
-//   - true (resident): the channel stays. One rewrite of the channel file,
-//     ever. The cost is that the node decrypts every check any other radio
+//   - true (resident): the channel stays. One rewrite of the channel file
+//     for the write, and one more the day it is removed. The cost is that the node decrypts every check any other radio
 //     sends on the channel into its 16-entry offline message queue, which
 //     can push out the host's own unread channel messages, and tells the
 //     host's app a message is waiting each time.
