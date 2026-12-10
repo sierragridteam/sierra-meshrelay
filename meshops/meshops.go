@@ -209,6 +209,11 @@ func (s *Session) call(ctx context.Context, frame []byte, codes ...byte) ([]byte
 type SelfInfo struct {
 	Pubkey string // 64 lowercase hex
 	Name   string
+	// RawName is the name's bytes as the node holds them, up to the first
+	// NUL. Name drops what isn't valid UTF-8 (a name the firmware cut at 31
+	// bytes in the middle of a character); the node itself uses these bytes,
+	// so anything that has to match what it transmits is built from them.
+	RawName []byte
 }
 
 // AppStart starts an app session on the node and returns its identity.
@@ -223,6 +228,11 @@ func (s *Session) AppStart(ctx context.Context, appName string) (SelfInfo, error
 	si := SelfInfo{Pubkey: hex.EncodeToString(f[4 : 4+PubkeySize])}
 	if len(f) > selfInfoNameOff {
 		si.Name = cString(f[selfInfoNameOff:])
+		raw := f[selfInfoNameOff:]
+		if i := bytes.IndexByte(raw, 0); i >= 0 {
+			raw = raw[:i]
+		}
+		si.RawName = append([]byte(nil), raw...)
 	}
 	return si, nil
 }

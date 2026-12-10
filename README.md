@@ -110,7 +110,7 @@ What to do with a node belongs to the service that uses it. The relay provides t
 - leases with priorities,
 - companion operations over a lease (`meshops`),
 - a check of a shared repeater (`CheckRepeater`),
-- a message sent on a hashtag channel whose packet it can name (`SendChannelCheck`), to learn which radios it reached,
+- a message sent on a hashtag channel whose packet it can name (`SendChannelCheck`), to learn which radios it reached; the channel is on the node only for that send,
 - records of every check.
 
 For the Grid, the telemetry poller lives in [sierragridteam/sierra-data](https://github.com/sierragridteam/sierra-data) (`internal/relaytelemetry`). It decides:

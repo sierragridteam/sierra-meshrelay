@@ -1,7 +1,9 @@
 package e2e
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"testing"
 	"time"
@@ -18,9 +20,22 @@ func (quietHolder) Deliver([]byte) {}
 func (quietHolder) Notify(any)     {}
 func (quietHolder) End(string)     {}
 
+// The packet for "#sierra-test", 1765400000, "Cabin Node", "sierra check
+// 7f3a9c21", worked out with openssl (AES-128-ECB, HMAC-SHA256) and
+// sha256sum from the firmware's layout, not with meshproto: the tests below
+// compare what the relay says and what the node is told against these.
+const (
+	vectorPayload = "a7505b18780d712bef6466e1decc3afea5694230bcbc53789f97d3751d8c6c4cce920052cd71795166e1c4802c083d13832d46"
+	vectorHash    = "d8a02454762c254b"
+	vectorText    = "sierra check 7f3a9c21"
+)
+
+func vectorClock() time.Time { return time.Unix(1765400000, 700e6) }
+
 // TestChannelCheck: the relay has one gateway's node send a message on a
 // hashtag channel and names the packet; another gateway's radio hears that
-// packet, and the record its bridge reports carries the same hash.
+// packet, and the record its bridge reports carries the same hash. The
+// channel is on the sending node only for the send.
 func TestChannelCheck(t *testing.T) {
 	lr := startRelay(t, func(c *relay.Config) { c.Listen = []string{relay.ListenHeard} })
 	l := &listener{}
@@ -41,8 +56,10 @@ func TestChannelCheck(t *testing.T) {
 	})
 	lr.waitGateway("ridge", "ridge listening", func(d gatewayDetail) bool { return connected(d) && rb.Status().SharesHeard })
 
+	var willAdd []int
 	req := relay.ChannelCheckRequest{Gateway: "cabin", Client: "checks", Priority: relay.PriorityBackground,
-		Channel: "#sierra-test", Text: "sierra check 7f3a9c21"}
+		Channel: "#sierra-test", Text: vectorText, Now: vectorClock,
+		WillAdd: func(slot int) error { willAdd = append(willAdd, slot); return nil }}
 
 	// Someone is using the gateway: nothing is sent, and no hash is given.
 	held, err := lr.relay.Acquire(relay.LeaseRequest{Gateway: "cabin", Client: "a person", Role: relay.RoleAgent,
@@ -50,32 +67,51 @@ func TestChannelCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c, err := lr.relay.SendChannelCheck(ctx, req); !errors.Is(err, relay.ErrBusy) || c.Hash != "" || len(cabinMesh.Sent()) != 0 {
+	if c, err := lr.relay.SendChannelCheck(ctx, req); !errors.Is(err, relay.ErrBusy) || c.Hash != "" || c.MaybeSent || c.ChannelLeft ||
+		len(cabinMesh.Sent()) != 0 || len(cabinMesh.ChannelCommands()) != 0 {
 		t.Fatalf("busy gateway: %+v %v, sent %d", c, err, len(cabinMesh.Sent()))
 	}
 	lr.relay.Release(held)
 
-	before := time.Now().Add(-time.Second)
 	c, err := lr.relay.SendChannelCheck(ctx, req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Pubkey != cabin.PubkeyHex() || !c.ChannelAdded || len(c.Hash) != 16 || c.SentAt.Before(before) || c.SentAt.Nanosecond() != 0 {
-		t.Fatalf("check %+v", c)
+	if c.Pubkey != cabin.PubkeyHex() || !c.ChannelAdded || c.ChannelLeft || !c.SlotKnown || c.Slot != 2 || c.MaybeSent ||
+		!c.SentAt.Equal(time.Unix(1765400000, 0)) || len(willAdd) != 1 || willAdd[0] != 2 {
+		t.Fatalf("check %+v, willAdd %v", c, willAdd)
+	}
+	if c.Hash != vectorHash {
+		t.Fatalf("the relay names the packet %s, the vector is %s", c.Hash, vectorHash)
 	}
 	if name, k := cabinMesh.ChannelAt(1); name != "family" || k != private {
 		t.Fatal("the host's channel was touched")
 	}
-	if name, _ := cabinMesh.ChannelAt(2); name != "#sierra-test" {
-		t.Fatalf("slot 2 holds %q", name)
+	// The channel is gone again: the slot is as it was.
+	if name, k := cabinMesh.ChannelAt(2); name != "" || k != [meshproto.ChannelKeySize]byte{} {
+		t.Fatalf("slot 2 still holds %q after the check", name)
+	}
+	// What the node was told, byte for byte: the channel into slot 2, the
+	// message on slot 2 with the vector's timestamp, slot 2 emptied.
+	cmds := cabinMesh.ChannelCommands()
+	if len(cmds) != 3 || cmds[0][0] != 32 || cmds[0][1] != 2 || cmds[2][0] != 32 || cmds[2][1] != 2 ||
+		!bytes.Equal(cmds[2][2:], make([]byte, 32+meshproto.ChannelKeySize)) {
+		t.Fatalf("the node was sent %x", cmds)
+	}
+	if want := "0300" + "02" + "c0dd3969" + hex.EncodeToString([]byte(vectorText)); hex.EncodeToString(cmds[1]) != want {
+		t.Fatalf("the send command was %x, want %s", cmds[1], want)
 	}
 	sent := cabinMesh.Sent()
 	if len(sent) != 1 {
 		t.Fatalf("the node sent %d packets", len(sent))
 	}
+	if got := hex.EncodeToString(sent[0]); got != "1500"+vectorPayload {
+		t.Fatalf("the node transmitted %s", got)
+	}
 
-	// Ridge's radio hears it, one hop on.
-	payload := sent[0][2:]
+	// Ridge's radio hears it, one hop on. The frame is made from the vector,
+	// not from what the simulator built.
+	payload, _ := hex.DecodeString(vectorPayload)
 	rx := append([]byte{meshproto.PushLogRxData, 0x10, 0xB0, byte(meshproto.PayloadGroupText<<2) | meshproto.RouteFlood, 1, 0x7C}, payload...)
 	if err := ridge.Push(rx); err != nil {
 		t.Fatal(err)
@@ -97,11 +133,16 @@ func TestChannelCheck(t *testing.T) {
 		t.Fatalf("heard %+v, the check was %+v", h, c)
 	}
 
-	// A second check finds the channel and adds nothing; its packet differs.
+	// A second check, told where the channel went last time, reads that one
+	// slot, adds, sends and removes again; its packet differs.
 	req.Text = "sierra check 00000001"
+	req.SlotHint = &c.Slot
 	c2, err := lr.relay.SendChannelCheck(ctx, req)
-	if err != nil || c2.ChannelAdded || c2.Hash == c.Hash || len(cabinMesh.Sent()) != 2 {
+	if err != nil || !c2.ChannelAdded || c2.ChannelLeft || c2.Slot != 2 || c2.Hash == c.Hash || len(cabinMesh.Sent()) != 2 {
 		t.Fatalf("second check %+v %v", c2, err)
+	}
+	if name, _ := cabinMesh.ChannelAt(2); name != "" {
+		t.Fatalf("slot 2 holds %q after the second check", name)
 	}
 
 	// A node with no free slot is left as it is, and sends nothing.
@@ -111,8 +152,9 @@ func TestChannelCheck(t *testing.T) {
 	full := startMeshNode(t, "Full Node", fullMesh)
 	startBridge(t, lr, "full", lr.createGateway("full"), full)
 	lr.waitGateway("full", "full online", connected)
-	req.Gateway = "full"
-	if c, err := lr.relay.SendChannelCheck(ctx, req); !errors.Is(err, relay.ErrNoFreeChannel) || c.Hash != "" || len(fullMesh.Sent()) != 0 {
+	req.Gateway, req.SlotHint = "full", nil
+	if c, err := lr.relay.SendChannelCheck(ctx, req); !errors.Is(err, relay.ErrNoFreeChannel) || c.Hash != "" || c.MaybeSent || c.ChannelLeft ||
+		len(fullMesh.Sent()) != 0 || len(fullMesh.ChannelCommands()) != 0 {
 		t.Fatalf("full node: %+v %v", c, err)
 	}
 	if name, k := fullMesh.ChannelAt(1); name != "family" || k != private {
@@ -123,5 +165,155 @@ func TestChannelCheck(t *testing.T) {
 	req.Channel = "family"
 	if _, err := lr.relay.SendChannelCheck(ctx, req); err == nil {
 		t.Fatal("a private channel name was accepted")
+	}
+}
+
+// checkNode starts a relay with one gateway, "cabin", on a simulated node.
+func checkNode(t *testing.T, name string) (*localRelay, *meshsim.Node, relay.ChannelCheckRequest) {
+	t.Helper()
+	lr := startRelay(t)
+	mesh := meshsim.New()
+	startBridge(t, lr, "cabin", lr.createGateway("cabin"), startMeshNode(t, name, mesh))
+	lr.waitGateway("cabin", "cabin online", connected)
+	return lr, mesh, relay.ChannelCheckRequest{Gateway: "cabin", Client: "checks", Priority: relay.PriorityBackground,
+		Channel: "#sierra-test", Text: vectorText, Now: vectorClock}
+}
+
+// A host that already has the channel sends on it, and its node is not
+// written at all.
+func TestChannelCheckOnAHostsOwnChannel(t *testing.T) {
+	lr, mesh, req := checkNode(t, "Cabin Node")
+	key, _ := meshproto.HashtagChannelKey("#sierra-test")
+	mesh.PutChannel(3, "tests (mine)", key)
+	req.WillAdd = func(int) error { t.Error("WillAdd called for a channel the host has"); return nil }
+	c, err := lr.relay.SendChannelCheck(context.Background(), req)
+	if err != nil || c.ChannelAdded || c.ChannelLeft || c.Slot != 3 || c.Hash != vectorHash {
+		t.Fatalf("check %+v %v", c, err)
+	}
+	if name, k := mesh.ChannelAt(3); name != "tests (mine)" || k != key {
+		t.Fatalf("the host's channel changed: %q", name)
+	}
+	for _, cmd := range mesh.ChannelCommands() {
+		if cmd[0] == 32 {
+			t.Fatalf("the node's channels were written: %x", cmd)
+		}
+	}
+	// A removal asked for by mistake on another slot writes nothing either.
+	mesh.PutChannel(4, "family", [meshproto.ChannelKeySize]byte{7})
+	rm, err := lr.relay.RemoveChannel(context.Background(), relay.ChannelRemoveRequest{Gateway: "cabin", Client: "checks", Channel: "#sierra-test", Slot: 4})
+	if err != nil || rm.Removed {
+		t.Fatalf("removal on a slot with another channel: %+v %v", rm, err)
+	}
+	if name, _ := mesh.ChannelAt(4); name != "family" {
+		t.Fatal("another channel was removed")
+	}
+}
+
+// The node's name as SELF_INFO gives it was cut by the firmware in the
+// middle of a character. The hash the relay gives is the one of the packet
+// with the name's raw bytes (worked out with openssl, not meshproto).
+func TestChannelCheckWithANameCutMidCharacter(t *testing.T) {
+	lr, mesh, req := checkNode(t, "Granite Ridge Gateway Node 01 \xf0\x9f\x8f\x94"[:31])
+	c, err := lr.relay.SendChannelCheck(context.Background(), req)
+	if err != nil || c.Hash != "f21485bec8332c39" {
+		t.Fatalf("check %+v %v", c, err)
+	}
+	heard, ok := meshproto.ParseHeard(append([]byte{meshproto.PushLogRxData, 0x10, 0xB0}, mesh.Sent()[0]...))
+	if !ok || heard.Hash != c.Hash {
+		t.Fatalf("receivers report %s, the relay said %s", heard.Hash, c.Hash)
+	}
+}
+
+// The slot can't be emptied after the send: the check still counts (it was
+// sent), the caller is told the channel is left, and RemoveChannel takes it
+// off later.
+func TestChannelCheckLeftOnTheNodeIsRemovedLater(t *testing.T) {
+	lr, mesh, req := checkNode(t, "Cabin Node")
+	// The clock is read after the channel is written and before the send:
+	// from here the node ignores the next write to its channels.
+	req.Now = func() time.Time { mesh.Lose(32, 1); return vectorClock() }
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	c, err := lr.relay.SendChannelCheck(ctx, req)
+	if err != nil || c.Hash != vectorHash || !c.ChannelAdded || !c.ChannelLeft || c.Slot != 1 {
+		t.Fatalf("check %+v %v", c, err)
+	}
+	if name, _ := mesh.ChannelAt(1); name != "#sierra-test" {
+		t.Fatalf("slot 1 holds %q", name)
+	}
+	rm, err := lr.relay.RemoveChannel(context.Background(), relay.ChannelRemoveRequest{Gateway: "cabin", Client: "checks",
+		Priority: relay.PriorityBackground, Channel: "#sierra-test", Slot: c.Slot})
+	if err != nil || !rm.Removed {
+		t.Fatalf("removal: %+v %v", rm, err)
+	}
+	if name, k := mesh.ChannelAt(1); name != "" || k != [meshproto.ChannelKeySize]byte{} {
+		t.Fatalf("slot 1 after the removal: %q", name)
+	}
+	// Asked again: nothing there, nothing written, no error.
+	n := len(mesh.ChannelCommands())
+	if rm, err = lr.relay.RemoveChannel(context.Background(), relay.ChannelRemoveRequest{Gateway: "cabin", Client: "checks",
+		Channel: "#sierra-test", Slot: c.Slot}); err != nil || rm.Removed || len(mesh.ChannelCommands()) != n {
+		t.Fatalf("second removal: %+v %v", rm, err)
+	}
+	if len(mesh.Sent()) != 1 {
+		t.Fatalf("removals transmitted: %d packets", len(mesh.Sent()))
+	}
+}
+
+// What an error says about whether anything went out.
+func TestChannelCheckErrorsSayWhetherTheNodeMayHaveSent(t *testing.T) {
+	// The node takes the send and its answer never arrives: no hash, and
+	// the caller is told the node may have sent, and that the channel is
+	// still on it.
+	lr, mesh, req := checkNode(t, "Cabin Node")
+	mesh.Mute(3, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	c, err := lr.relay.SendChannelCheck(ctx, req)
+	cancel()
+	if err == nil || c.Hash != "" || !c.SentAt.IsZero() || !c.MaybeSent || c.MaybeHash != vectorHash ||
+		!c.MaybeSentAt.Equal(time.Unix(1765400000, 0)) || !c.ChannelLeft || c.Slot != 1 || len(mesh.Sent()) != 1 {
+		t.Fatalf("unanswered send: %+v %v, sent %d", c, err, len(mesh.Sent()))
+	}
+	if rm, err := lr.relay.RemoveChannel(context.Background(), relay.ChannelRemoveRequest{Gateway: "cabin", Client: "checks",
+		Channel: "#sierra-test", Slot: c.Slot}); err != nil {
+		t.Fatalf("removal: %+v %v", rm, err)
+	}
+	if name, _ := mesh.ChannelAt(1); name != "" {
+		t.Fatalf("slot 1 after the removal: %q", name)
+	}
+
+	// The write of the channel is never answered and never lands: nothing
+	// was sent for certain, and a removal is owed all the same, since the
+	// relay can't know the write didn't land.
+	mesh.Lose(32, 1)
+	var recorded []int
+	req.WillAdd = func(slot int) error { recorded = append(recorded, slot); return nil }
+	ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+	c, err = lr.relay.SendChannelCheck(ctx, req)
+	cancel()
+	if err == nil || c.Hash != "" || c.MaybeSent || c.MaybeHash != "" || !c.ChannelLeft || c.ChannelAdded || c.Slot != 1 ||
+		len(recorded) != 1 || len(mesh.Sent()) != 1 {
+		t.Fatalf("unanswered channel write: %+v %v, sent %d", c, err, len(mesh.Sent()))
+	}
+	if rm, err := lr.relay.RemoveChannel(context.Background(), relay.ChannelRemoveRequest{Gateway: "cabin", Client: "checks",
+		Channel: "#sierra-test", Slot: c.Slot}); err != nil || rm.Removed {
+		t.Fatalf("removal of a channel that never landed: %+v %v", rm, err)
+	}
+
+	// The caller could not record the removal it would owe: nothing is
+	// written and nothing sent.
+	stop := errors.New("state not saved")
+	req.WillAdd = func(int) error { return stop }
+	n := len(mesh.ChannelCommands())
+	c, err = lr.relay.SendChannelCheck(context.Background(), req)
+	if !errors.Is(err, stop) || c.Hash != "" || c.MaybeSent || c.ChannelLeft || len(mesh.ChannelCommands()) != n || len(mesh.Sent()) != 1 {
+		t.Fatalf("WillAdd refused: %+v %v", c, err)
+	}
+
+	// No slot for the channel: a certain no, with nothing left behind.
+	req.WillAdd = nil
+	mesh.SetChannelSlots(1)
+	if c, err = lr.relay.SendChannelCheck(context.Background(), req); !errors.Is(err, relay.ErrNoFreeChannel) || c.MaybeSent || c.ChannelLeft {
+		t.Fatalf("one-slot node: %+v %v", c, err)
 	}
 }

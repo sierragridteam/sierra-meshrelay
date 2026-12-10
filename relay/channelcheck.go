@@ -3,7 +3,10 @@ package relay
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"time"
+
+	"github.com/dpup/prefab/logging"
 
 	"github.com/sierragridteam/sierra-meshrelay/meshops"
 	"github.com/sierragridteam/sierra-meshrelay/meshproto"
@@ -21,6 +24,16 @@ type ChannelCheckRequest struct {
 	Channel string
 	// Text is the message. The node puts its own name in front.
 	Text string
+	// SlotHint is the slot the channel was in last time (ChannelCheck.Slot),
+	// looked at first; nil to walk the node's slots.
+	SlotHint *int
+	// WillAdd, if set, is called with the slot just before the channel is
+	// written to a node that doesn't have it, so the caller can record that
+	// a removal is owed before anything is on the node. An error from it
+	// stops the check with nothing written or sent.
+	WillAdd func(slot int) error
+	// Now is the clock the message is stamped by; nil for the relay's.
+	Now func() time.Time
 }
 
 // ChannelCheck is a channel message a gateway's node was asked to send.
@@ -30,17 +43,33 @@ type ChannelCheck struct {
 	// Hash is the packet's hash: what any radio that hears it reports
 	// (HeardPacket.Hash), whatever path it came by. It is worked out from
 	// the node's name, the channel and the message, not read back from the
-	// node, which doesn't give it.
+	// node, which doesn't give it. Empty whenever SendChannelCheck returns
+	// an error.
 	Hash string
 	// ChannelHash is the channel's 1-byte hash (HeardPacket.Channel).
 	ChannelHash string
 	// SentAt is the time stamped on the message (whole seconds), by the
-	// relay's clock: about when the node took it. The node sends it after
-	// the firmware's own short delay.
+	// relay's clock, read just before the send command went to the node. The
+	// node sends after the firmware's own short delay. Zero on an error.
 	SentAt time.Time
-	// ChannelAdded says the channel was put on the node for this check: it
-	// took a free channel slot and stays there.
+	// Slot is the channel slot used, when SlotKnown.
+	Slot      int
+	SlotKnown bool
+	// ChannelAdded says the node didn't have the channel and it was written
+	// to an empty slot for this send.
 	ChannelAdded bool
+	// ChannelLeft says the channel this call added is still on the node, or
+	// may be: taking it off again failed, or the lease ended first. Set on
+	// success and on error alike. The caller owes a RemoveChannel on Slot.
+	ChannelLeft bool
+	// MaybeSent, on an error, says the send command had gone to the node
+	// when things went wrong (a timeout, a lease that ended), so the node may
+	// have transmitted. MaybeHash and MaybeSentAt are what the packet would
+	// be. They are for a log line and for airtime bookkeeping: a check that
+	// may not have gone out must not be reported as one that did.
+	MaybeSent   bool
+	MaybeHash   string
+	MaybeSentAt time.Time
 }
 
 // ErrNoFreeChannel means the gateway's node doesn't have the channel and has
@@ -48,13 +77,23 @@ type ChannelCheck struct {
 var ErrNoFreeChannel = meshops.ErrNoFreeChannel
 
 // SendChannelCheck has a gateway's node send one message on a hashtag
-// channel, under a lease, and says which packet that is. The channel is
-// added to the node's first free slot if it isn't there. One packet is
-// transmitted (a flood, which repeaters carry on); nothing is transmitted
-// when it returns an error from before the send (ErrBusy, an
-// *UnavailableError, ErrNoFreeChannel). An error matching ErrLeaseEnded
-// leaves it unknown whether the node sent; Hash is empty on every error, so
-// a check that may not have gone out is never taken for one that did.
+// channel, under one lease, and says which packet that is.
+//
+// A node whose host already has the channel (the same key, under any name)
+// sends on it and is left exactly as it was. Otherwise the channel is
+// written to an empty slot, the message is sent, and the slot is written
+// back to empty before the lease is given up: the channel is on the node
+// only for its own send, so the node never takes in other radios' checks as
+// messages for its host. If the slot can't be emptied (the lease ended, the
+// node stopped answering), ChannelLeft says so and the caller must call
+// RemoveChannel later.
+//
+// One packet is transmitted (a flood, which repeaters carry on). Nothing is
+// transmitted when it returns an error and MaybeSent is false (ErrBusy, an
+// *UnavailableError, ErrNoFreeChannel, a refusal by the node). On every
+// error Hash is empty and SentAt zero, so a check that may not have gone
+// out is never taken for one that did; MaybeSent tells a certain "no" from
+// "unknown".
 func (r *Relay) SendChannelCheck(ctx context.Context, req ChannelCheckRequest) (ChannelCheck, error) {
 	res := ChannelCheck{Gateway: req.Gateway}
 	key, err := meshproto.HashtagChannelKey(req.Channel)
@@ -62,6 +101,15 @@ func (r *Relay) SendChannelCheck(ctx context.Context, req ChannelCheckRequest) (
 		return res, err
 	}
 	res.ChannelHash = hex.EncodeToString([]byte{meshproto.ChannelHash(key)})
+	hint := -1
+	if req.SlotHint != nil {
+		hint = *req.SlotHint
+	}
+	now := req.Now
+	if now == nil {
+		now = r.now
+	}
+	sent := false
 	err = r.Use(ctx, LeaseRequest{Gateway: req.Gateway, Client: req.Client, Role: RoleAgent, Priority: req.Priority},
 		func(ctx context.Context, s *meshops.Session) error {
 			self, err := s.AppStart(ctx, "sierra-relay")
@@ -69,23 +117,141 @@ func (r *Relay) SendChannelCheck(ctx context.Context, req ChannelCheckRequest) (
 				return err
 			}
 			res.Pubkey = self.Pubkey
-			at := r.now().Truncate(time.Second)
+			// The firmware puts the name's own bytes in front of the text,
+			// valid UTF-8 or not, so the packet is built from those.
+			name := string(self.RawName)
 			// Before anything is written to the node: a message the hash
 			// can't be worked out for is not sent.
-			hash, err := meshproto.GroupTextHash(key, uint32(at.Unix()), self.Name, req.Text)
+			if _, err := meshproto.GroupTextHash(key, 0, name, req.Text); err != nil {
+				return err
+			}
+			idx, added, err := s.EnsureChannelAt(ctx, req.Channel, key, hint, func(slot int) error {
+				res.Slot, res.SlotKnown = slot, true
+				if req.WillAdd != nil {
+					if err := req.WillAdd(slot); err != nil {
+						return err
+					}
+				}
+				// Whether the write lands is not known until the node
+				// answers, so the channel counts as left from here.
+				res.ChannelLeft = true
+				logging.Infow(r.ctx, "Channel check: writing the check channel to an empty slot for one send",
+					"gateway", req.Gateway, "slot", slot, "channel", req.Channel)
+				return nil
+			})
+			var refused *meshops.RefusedError
+			if err != nil {
+				if errors.As(err, &refused) {
+					res.ChannelLeft = false // the node said no: nothing was written
+				}
+				return err
+			}
+			res.Slot, res.SlotKnown, res.ChannelAdded = idx, true, added
+			// Stamped after the channel work, which can take a walk over 40
+			// slots, and just before the command.
+			at := now().Truncate(time.Second)
+			hash, _ := meshproto.GroupTextHash(key, uint32(at.Unix()), name, req.Text)
+			res.MaybeSent, res.MaybeHash, res.MaybeSentAt = true, hash, at
+			sendErr := s.SendChannelText(ctx, idx, at, req.Text)
+			if sendErr == nil {
+				sent = true
+				res.MaybeSent, res.MaybeHash, res.MaybeSentAt = false, "", time.Time{}
+				res.Hash, res.SentAt = hash, at
+			} else if errors.As(sendErr, &refused) {
+				res.MaybeSent, res.MaybeHash, res.MaybeSentAt = false, "", time.Time{}
+			}
+			if added {
+				// The packet is already built and queued in the node; taking
+				// the channel off again doesn't stop it.
+				if err := s.ClearChannel(ctx, idx); err != nil {
+					logging.Warnw(r.ctx, "Channel check: the check channel could not be taken off the node again; a removal is owed",
+						"gateway", req.Gateway, "slot", idx, "channel", req.Channel, "error", err)
+				} else {
+					res.ChannelLeft = false
+				}
+			}
+			return sendErr
+		})
+	if res.ChannelLeft && !res.ChannelAdded {
+		// The write was never answered: logged here, since the lease is gone.
+		logging.Warnw(r.ctx, "Channel check: the check channel may be on the node; a removal is owed",
+			"gateway", req.Gateway, "slot", res.Slot, "channel", req.Channel)
+	}
+	if sent {
+		// The node took the send. A lease that ended after that (while the
+		// channel was being taken off) doesn't unsend it.
+		return res, nil
+	}
+	res.Hash, res.SentAt = "", time.Time{}
+	if err == nil {
+		err = errors.New("relay: the channel check was not sent")
+	}
+	return res, err
+}
+
+// ChannelRemoveRequest asks for a hashtag channel that an earlier
+// SendChannelCheck left on a node (ChannelCheck.ChannelLeft) to be taken off.
+type ChannelRemoveRequest struct {
+	Gateway  string
+	Client   string
+	Priority int
+	Channel  string
+	Slot     int // ChannelCheck.Slot of the call that left it
+}
+
+// ChannelRemoval is what RemoveChannel found.
+type ChannelRemoval struct {
+	Pubkey string // the node
+	// Removed says the slot held the channel and is now empty. False with a
+	// nil error means the slot didn't hold it (it was never written, or
+	// someone has changed the slot since): nothing was written.
+	Removed bool
+}
+
+// RemoveChannel empties one slot of a gateway's node, under a lease, if and
+// only if it holds the hashtag channel's key. Nothing is transmitted. An
+// error means the slot could not be read or written and the removal is
+// still owed.
+func (r *Relay) RemoveChannel(ctx context.Context, req ChannelRemoveRequest) (ChannelRemoval, error) {
+	var res ChannelRemoval
+	key, err := meshproto.HashtagChannelKey(req.Channel)
+	if err != nil {
+		return res, err
+	}
+	done := false
+	err = r.Use(ctx, LeaseRequest{Gateway: req.Gateway, Client: req.Client, Role: RoleAgent, Priority: req.Priority},
+		func(ctx context.Context, s *meshops.Session) error {
+			self, err := s.AppStart(ctx, "sierra-relay")
 			if err != nil {
 				return err
 			}
-			idx, added, err := s.EnsureChannel(ctx, req.Channel, key)
+			res.Pubkey = self.Pubkey
+			c, err := s.Channel(ctx, req.Slot)
+			var refused *meshops.RefusedError
+			if errors.As(err, &refused) {
+				done = true // not a slot of this node
+				return nil
+			}
 			if err != nil {
 				return err
 			}
-			res.ChannelAdded = added
-			if err := s.SendChannelText(ctx, idx, at, req.Text); err != nil {
+			if c.Key != key {
+				done = true
+				return nil
+			}
+			if err := s.ClearChannel(ctx, req.Slot); err != nil {
 				return err
 			}
-			res.Hash, res.SentAt = hash, at
+			done, res.Removed = true, true
+			logging.Infow(r.ctx, "Channel check: took the check channel off the node",
+				"gateway", req.Gateway, "slot", req.Slot, "channel", req.Channel)
 			return nil
 		})
-	return res, err
+	if done {
+		return res, nil
+	}
+	if err == nil {
+		err = errors.New("relay: the channel was not removed")
+	}
+	return ChannelRemoval{}, err
 }

@@ -60,6 +60,8 @@ type Node struct {
 	reqTag        uint32
 	out           func([]byte) // where frames the node sends on its own go
 	name          string       // the node's own name, put in front of channel messages
+	lose, mute    map[byte]int // commands to drop, or to act on without answering
+	got           [][]byte     // the channel commands received (3, 32), as sent
 	channels      []channel    // channel slots; an empty one has no name and a zero key
 	sent          [][]byte     // packets the node transmitted for channel messages
 
@@ -88,6 +90,36 @@ func (n *Node) SetName(name string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.name = name
+}
+
+// Lose makes the node ignore the next n commands of this code: nothing
+// happens and nothing is answered (the frame never arrived).
+func (n *Node) Lose(cmd byte, times int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.lose == nil {
+		n.lose = map[byte]int{}
+	}
+	n.lose[cmd] = times
+}
+
+// Mute makes the node act on the next n commands of this code without
+// answering (the answer never arrived).
+func (n *Node) Mute(cmd byte, times int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.mute == nil {
+		n.mute = map[byte]int{}
+	}
+	n.mute[cmd] = times
+}
+
+// ChannelCommands returns the channel commands the node has received
+// (send a message, set a slot), byte for byte, in order.
+func (n *Node) ChannelCommands() [][]byte {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([][]byte(nil), n.got...)
 }
 
 // SetChannelSlots gives the node this many channel slots, keeping what the
@@ -325,8 +357,19 @@ func (n *Node) Handle(f []byte, reply func([]byte)) bool {
 		}
 		return hex.EncodeToString(f[off : off+32]), true
 	}
-	errFrame := func(code byte) { reply([]byte{1, code}) }
+	if n.lose[f[0]] > 0 {
+		n.lose[f[0]]--
+		return true
+	}
 	n.out = reply
+	if n.mute[f[0]] > 0 {
+		n.mute[f[0]]--
+		reply = func([]byte) {}
+	}
+	if f[0] == 3 || f[0] == 32 {
+		n.got = append(n.got, append([]byte(nil), f...))
+	}
+	errFrame := func(code byte) { reply([]byte{1, code}) }
 	switch f[0] {
 	case 3: // SEND_CHANNEL_TXT_MSG: txt_type, channel_idx, timestamp, text
 		if len(f) < 7 {

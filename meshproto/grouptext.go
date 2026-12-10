@@ -55,7 +55,8 @@ func ChannelHash(key [ChannelKeySize]byte) byte {
 // GroupTextPayload is the payload of the channel text packet a node sends
 // for CMD_SEND_CHANNEL_TXT_MSG: the channel hash, a 2-byte MAC and the
 // encrypted "timestamp, 0, <sender>: <text>". sender is the sending node's
-// own name, which the firmware puts in front; timestamp is the one given
+// own name byte for byte (valid UTF-8 or not), which the firmware puts in
+// front; timestamp is the one given
 // with the command.
 func GroupTextPayload(key [ChannelKeySize]byte, timestamp uint32, sender, text string) ([]byte, error) {
 	msg := sender + ": " + text

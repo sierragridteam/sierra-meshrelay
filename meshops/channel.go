@@ -89,31 +89,68 @@ func (s *Session) SetChannel(ctx context.Context, idx int, name string, key [mes
 	return err
 }
 
+// ClearChannel empties a slot: no name and an all-zero key.
+func (s *Session) ClearChannel(ctx context.Context, idx int) error {
+	return s.SetChannel(ctx, idx, "", [meshproto.ChannelKeySize]byte{})
+}
+
 // EnsureChannel returns the slot holding the channel with this key, adding
 // it under name to the first empty slot when the node doesn't have it. It
 // never writes a slot in use: with none empty it gives ErrNoFreeChannel.
 func (s *Session) EnsureChannel(ctx context.Context, name string, key [meshproto.ChannelKeySize]byte) (idx int, added bool, err error) {
+	return s.EnsureChannelAt(ctx, name, key, -1, nil)
+}
+
+// EnsureChannelAt is EnsureChannel that looks at slot hint first (the slot
+// the channel was in last time; negative for none), so a node whose slots
+// haven't changed costs one read instead of a walk over all of them. A
+// hinted slot that holds the key is used; one that is empty takes the
+// channel; one that holds anything else, or doesn't exist, falls back to
+// the walk. willAdd, if set, is called with the slot just before the
+// channel is written to it, and an error from it stops the write.
+func (s *Session) EnsureChannelAt(ctx context.Context, name string, key [meshproto.ChannelKeySize]byte, hint int,
+	willAdd func(idx int) error) (idx int, added bool, err error) {
 	if key == [meshproto.ChannelKeySize]byte{} {
 		return 0, false, errors.New("meshops: a channel needs a key")
 	}
-	chans, err := s.Channels(ctx)
-	if err != nil {
-		return 0, false, err
-	}
 	free := -1
-	for _, c := range chans {
-		if c.Key == key {
-			return c.Index, false, nil
+	if hint >= 0 && hint <= 255 {
+		c, err := s.Channel(ctx, hint)
+		var re *RefusedError
+		switch {
+		case errors.As(err, &re): // not a slot of this node
+		case err != nil:
+			return 0, false, err
+		case c.Key == key:
+			return hint, false, nil
+		case c.Empty():
+			free = hint
 		}
-		if free < 0 && c.Empty() {
-			free = c.Index
+	}
+	if free < 0 {
+		chans, err := s.Channels(ctx)
+		if err != nil {
+			return 0, false, err
+		}
+		for _, c := range chans {
+			if c.Key == key {
+				return c.Index, false, nil
+			}
+			if free < 0 && c.Empty() {
+				free = c.Index
+			}
 		}
 	}
 	if free < 0 {
 		return 0, false, ErrNoFreeChannel
 	}
+	if willAdd != nil {
+		if err := willAdd(free); err != nil {
+			return 0, false, err
+		}
+	}
 	if err := s.SetChannel(ctx, free, name, key); err != nil {
-		return 0, false, err
+		return free, false, err
 	}
 	return free, true, nil
 }
