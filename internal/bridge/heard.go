@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -39,13 +38,17 @@ type stretch struct {
 
 type heardBuffer struct {
 	mu sync.Mutex
-	// clock gives the time every record and stretch is stamped with, under
+	// steady gives the time every record and stretch is stamped with, under
 	// mu, so they are in order. The bridge's never steps (Bridge.steady).
-	clock     func() time.Time
-	boot      string // names this run of the bridge; seq counts from 1 in it
-	seq       uint64
-	on        bool   // the relay asked for records (sticky across reconnects)
-	node      string // the node whose link is up; "" if none
+	// wall is the computer's clock, which may: see jumpLocked.
+	steady, wall func() time.Time
+	offset       int64  // ms added to steady: what jumps have moved the clock by
+	last         int64  // the last time given out
+	boot         string // names this run of the bridge; seq counts from 1 in it
+	seq          uint64
+	on           bool   // the relay asked for records (sticky across reconnects)
+	node         string // the node whose link is up; "" if none
+	// stretches wait for the relay, oldest first.
 	stretches []*stretch
 	buffered  int
 	// pending is the message sent and not yet acknowledged. It is sent again
@@ -60,11 +63,45 @@ func newBoot() string {
 	return hex.EncodeToString(b[:])
 }
 
+// maxClockJump is how far the computer's clock may run ahead of the steady
+// one before the bridge takes it that time passed unseen.
+const maxClockJump = 30 * time.Second
+
+// nowLocked reads the clock. If the computer's clock has run well ahead of
+// the steady one, the computer slept (a steady clock stops in suspend on
+// most systems) or its clock was set forward. The bridge can't say it
+// listened through that time: the running stretch ends at the last time
+// known good, the clock moves up to the computer's, and a new stretch
+// starts. What was stamped before keeps its times, which is right after a
+// sleep; after a clock set forward by more than maxClockJump they stay as
+// wrong as the clock was. A clock set back changes nothing.
 func (h *heardBuffer) nowLocked() int64 {
-	if h.clock == nil {
-		return time.Now().UnixMilli()
+	if h.steady == nil {
+		h.last = max(h.last, time.Now().UnixMilli())
+		return h.last
 	}
-	return h.clock().UnixMilli()
+	now := h.steady().UnixMilli() + h.offset
+	if h.wall != nil {
+		if ahead := h.wall().UnixMilli() - now; ahead > maxClockJump.Milliseconds() {
+			if s := h.open(); s != nil {
+				s.to, s.ended = max(h.last, s.from), true
+			}
+			h.offset += ahead
+			now += ahead
+			h.last = now
+			h.beginLocked(now)
+			return now
+		}
+	}
+	h.last = max(h.last, now)
+	return h.last
+}
+
+// touch reads the clock, so a jump is noticed close to when it happened.
+func (h *heardBuffer) touch() {
+	h.mu.Lock()
+	h.nowLocked()
+	h.mu.Unlock()
 }
 
 // open returns the stretch still running, or nil.
@@ -75,7 +112,8 @@ func (h *heardBuffer) open() *stretch {
 	return nil
 }
 
-func (h *heardBuffer) beginLocked() {
+// beginLocked starts a stretch at now, if one should be running and none is.
+func (h *heardBuffer) beginLocked(now int64) {
 	if !h.on || h.node == "" || h.open() != nil {
 		return
 	}
@@ -84,7 +122,7 @@ func (h *heardBuffer) beginLocked() {
 		h.stretches = h.stretches[1:]
 		h.pending = nil // it was of the stretch just dropped
 	}
-	h.stretches = append(h.stretches, &stretch{node: h.node, from: h.nowLocked()})
+	h.stretches = append(h.stretches, &stretch{node: h.node, from: now})
 }
 
 // setOn turns collecting on or off. Off forgets what was waiting.
@@ -96,7 +134,7 @@ func (h *heardBuffer) setOn(on bool) {
 	}
 	h.on = on
 	h.stretches, h.buffered, h.pending = nil, 0, nil
-	h.beginLocked()
+	h.beginLocked(h.nowLocked())
 }
 
 // start begins a stretch: the link to node (its pubkey) came up.
@@ -104,16 +142,17 @@ func (h *heardBuffer) start(node string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.node = node
-	h.beginLocked()
+	h.beginLocked(h.nowLocked())
 }
 
 // stop ends the running stretch: the node link went down.
 func (h *heardBuffer) stop() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	now := h.nowLocked() // may itself end the stretch, at an earlier time
 	h.node = ""
 	if s := h.open(); s != nil {
-		s.to, s.ended = h.nowLocked(), true
+		s.to, s.ended = now, true
 	}
 }
 
@@ -121,6 +160,7 @@ func (h *heardBuffer) stop() {
 func (h *heardBuffer) add(p meshproto.HeardPacket) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	now := h.nowLocked() // first: a jump ends the stretch and starts another
 	s := h.open()
 	if s == nil {
 		return
@@ -129,7 +169,7 @@ func (h *heardBuffer) add(p meshproto.HeardPacket) {
 		s.lost++
 		return
 	}
-	p.At = h.nowLocked()
+	p.At = now
 	s.packets = append(s.packets, p)
 	h.buffered++
 }
@@ -225,12 +265,11 @@ func (b *Bridge) agreed(s *session, want []string) {
 	b.heard.setOn(s.heard)
 }
 
-// errHeardAck ends a session whose relay stopped acknowledging heard
-// messages; what it didn't acknowledge is sent again on the next.
-var errHeardAck = errors.New("relay didn't acknowledge a heard message")
-
-// heardLoop sends heard messages while the session lives, one at a time:
-// a message is dropped from the buffer only when the relay acknowledges it.
+// heardLoop sends heard messages while the session lives, one at a time: a
+// message is dropped from the buffer only when the relay acknowledges it,
+// and is sent again, as it was, if no acknowledgement comes (a relay with
+// nobody to hand it to doesn't answer). A dead connection is the ping
+// loop's to notice; what is unacknowledged then goes to the next session.
 func (b *Bridge) heardLoop(ctx context.Context, s *session) error {
 	t := time.NewTicker(b.opts.HeardInterval)
 	defer t.Stop()
@@ -249,19 +288,38 @@ func (b *Bridge) heardLoop(ctx context.Context, s *session) error {
 				return err
 			}
 			timeout := time.NewTimer(b.opts.HeardAckTimeout)
-			for acked := false; !acked; {
+			acked := false
+			for waiting := true; waiting; {
 				select {
 				case seq := <-s.heardAcks:
 					acked = seq == m.Seq
+					waiting = !acked
 				case <-timeout.C:
-					return errHeardAck
+					waiting = false
 				case <-ctx.Done():
 					timeout.Stop()
 					return nil
 				}
 			}
 			timeout.Stop()
-			b.heard.took(m.Seq)
+			if acked {
+				b.heard.took(m.Seq)
+			}
+		}
+	}
+}
+
+// heardClock reads the heard clock regularly, also with no relay session,
+// so a sleep is noticed, and the stretch ended, close to when it began.
+func (b *Bridge) heardClock(ctx context.Context) {
+	t := time.NewTicker(b.opts.HeardInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			b.heard.touch()
+		case <-ctx.Done():
+			return
 		}
 	}
 }

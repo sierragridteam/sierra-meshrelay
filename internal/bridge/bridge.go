@@ -147,13 +147,14 @@ func New(opts Options) *Bridge {
 		relayClass:  ClassRetry,
 		started:     time.Now(),
 	}
-	b.heard.clock, b.heard.boot = b.steady, newBoot()
+	b.heard.steady, b.heard.wall, b.heard.boot = b.steady, time.Now, newBoot()
 	b.loadState()
 	return b
 }
 
 // Run runs both links until ctx ends.
 func (b *Bridge) Run(ctx context.Context) error {
+	go b.heardClock(ctx)
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() { defer wg.Done(); b.runNode(ctx) }()

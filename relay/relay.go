@@ -283,7 +283,7 @@ type gwState struct {
 	// heard is where the gateway's bridge has got to with its heard messages.
 	// It outlives the session: a bridge sends an unacknowledged one again
 	// after it reconnects.
-	heard heardState
+	heard map[string]*heardState // by bridge run (boot)
 }
 
 type metrics struct {
@@ -750,7 +750,9 @@ func (r *Relay) toNode(l *Lease, frame []byte) bool {
 func (r *Relay) fromNode(b *bridgeSession, frame []byte) {
 	push, l := r.deliver(b, frame)
 	if push != nil && l != nil {
-		l.Push(*push)
+		if err := safely(func() error { l.Push(*push); return nil }); err != nil {
+			logging.Warnw(r.ctx, "listener failed on a push", "gateway", b.gateway, "error", err.Error())
+		}
 	}
 }
 

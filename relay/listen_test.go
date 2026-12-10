@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -16,13 +17,18 @@ type recListener struct {
 	mu     sync.Mutex
 	pushes []Push
 	heard  []Heard
+	fail   func() error // if set, what Heard answers instead of taking it
 }
 
 func (l *recListener) Push(p Push) { l.mu.Lock(); l.pushes = append(l.pushes, p); l.mu.Unlock() }
-func (l *recListener) Heard(h Heard) {
+func (l *recListener) Heard(h Heard) error {
 	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.fail != nil {
+		return l.fail()
+	}
 	l.heard = append(l.heard, h)
-	l.mu.Unlock()
+	return nil
 }
 func (l *recListener) counts() (int, int) {
 	l.mu.Lock()
@@ -335,25 +341,98 @@ func TestListeningWithAnUpperCaseKey(t *testing.T) {
 }
 
 // One estimate of the bridge's clock serves a run, so stretches that met end
-// to end at the bridge still do, however long each message took to arrive.
+// to end at the bridge still do, however long each message took to arrive:
+// a single late one moves nothing.
 func TestHeardWindowsStayEndToEnd(t *testing.T) {
 	st := &heardState{}
 	relay := time.UnixMilli(1_765_400_000_000)
 	bridge := relay.UnixMilli() - 10_000 // ten seconds behind
 	var last time.Time
-	for i, delay := range []int64{120, 40, 900, 200, 4000, 60} {
-		sent := bridge + int64(i)*5000
-		m := heardMsg{From: sent - 5000, To: sent, Now: sent}
-		h, ok := heardFrom(m, time.UnixMilli(sent+10_000+delay), st)
+	sent := bridge
+	send := func(delay int64) Heard {
+		sent += 5000
+		h, ok := heardFrom(heardMsg{From: sent - 5000, To: sent, Now: sent}, time.UnixMilli(sent+10_000+delay), st)
 		require.True(t, ok)
+		return h
+	}
+	for i, delay := range []int64{120, 40, 900, 200, 6000, 60, 30_000, 50} {
+		h := send(delay)
 		if i > 0 {
 			assert.Equal(t, last, h.From, "message %d", i)
 		}
 		last = h.To
 	}
 	assert.EqualValues(t, 10_120, st.skew.Milliseconds(), "arrival times that differ by less than a quarter second leave it be")
-	// The clocks drifting apart for real is followed.
-	sent := bridge + 100_000
-	h, _ := heardFrom(heardMsg{From: sent - 5000, To: sent, Now: sent}, time.UnixMilli(sent+10_000+8000), st)
-	assert.EqualValues(t, 18_000, h.Skew.Milliseconds())
+
+	// The bridge's clock falling behind for real shows on every message, and
+	// is followed once a window's worth agree.
+	for range skewWindow - 1 {
+		assert.EqualValues(t, 10_120, send(2100).Skew.Milliseconds())
+	}
+	assert.EqualValues(t, 12_100, send(2100).Skew.Milliseconds())
+	// And one that arrives sooner than the estimate allows lowers it at once.
+	assert.EqualValues(t, 11_000, send(1000).Skew.Milliseconds())
+}
+
+// Two bridges wrongly sharing a token take turns. Each run keeps its place:
+// one's message sent again after the other spoke is still taken once.
+func TestHeardRunsKeepTheirPlace(t *testing.T) {
+	h := newHarness(t, Config{Listen: []string{ListenHeard}})
+	l := &recListener{}
+	h.relay.SetListener(l)
+	tok := h.createGateway("gw-a")
+	now := time.Now().UnixMilli()
+	a, _ := h.listeningBridge("gw-a", tok, pubkeyA, ListenHeard)
+	a.sendJSON(heardJSON(1, pubkeyA, now))
+	a.expectAck(1)
+	b, _ := h.listeningBridge("gw-a", tok, pubkeyA, ListenHeard)
+	other := heardJSON(1, pubkeyB, now) // another run, and not the gateway's node
+	other["boot"] = "run-2"
+	b.sendJSON(other)
+	b.expectAck(1)
+	a2, _ := h.listeningBridge("gw-a", tok, pubkeyA, ListenHeard)
+	a2.sendJSON(heardJSON(1, pubkeyA, now))
+	a2.expectAck(1)
+	_, n := l.counts()
+	assert.Equal(t, 1, n)
+}
+
+// With nobody to hand a message to, it isn't acknowledged: the bridge keeps
+// it and sends it again.
+func TestHeardNotAcknowledgedWithNobodyToTakeIt(t *testing.T) {
+	h := newHarness(t, Config{Listen: []string{ListenHeard}})
+	b, _ := h.listeningBridge("gw-a", h.createGateway("gw-a"), pubkeyA, ListenHeard)
+	now := time.Now().UnixMilli()
+	noAck := func(why string) {
+		t.Helper()
+		b.sendJSON(heardJSON(1, pubkeyA, now))
+		b.sendJSON(map[string]any{"type": "error", "code": why})
+		eventually(t, 2*time.Second, func() bool { return strings.Contains(h.logs.String(), why) }, "not read")
+		select {
+		case m := <-b.controls:
+			t.Fatalf("%s: answered %v", why, m)
+		default:
+		}
+	}
+	noAck("no-listener-yet")
+
+	l := &recListener{fail: func() error { return errors.New("queue full") }}
+	h.relay.SetListener(l)
+	noAck("listener-refused")
+	l.mu.Lock()
+	l.fail = func() error { panic("a bug") }
+	l.mu.Unlock()
+	noAck("listener-panicked")
+
+	// The bridge's socket survived all that, and the message is taken once
+	// somebody can.
+	l.mu.Lock()
+	l.fail = nil
+	l.mu.Unlock()
+	b.sendJSON(heardJSON(1, pubkeyA, now))
+	b.expectAck(1)
+	_, n := l.counts()
+	assert.Equal(t, 1, n)
+	assert.Equal(t, uint64(1), l.heard[0].Seq)
+	assert.Equal(t, true, gatewayStatus(h, "gw-a")["online"])
 }

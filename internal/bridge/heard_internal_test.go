@@ -14,7 +14,7 @@ func (c *fakeClock) now() time.Time { return time.UnixMilli(c.ms) }
 
 func newTestBuffer() (*heardBuffer, *fakeClock) {
 	c := &fakeClock{ms: 1_000_000}
-	return &heardBuffer{clock: c.now, boot: "boot"}, c
+	return &heardBuffer{steady: c.now, boot: "boot"}, c
 }
 
 // drain acknowledges every message due, checking the windows meet end to end.
@@ -178,6 +178,49 @@ func TestHeardEvictionWhilePending(t *testing.T) {
 	}
 	if _, buffered, sent := h.counts(); kept != maxHeardStretch || buffered != 0 || sent != maxHeardStretch {
 		t.Fatalf("kept %d buffered %d sent %d", kept, buffered, sent)
+	}
+}
+
+// The computer slept (its clock ran on, the steady one didn't): the bridge
+// can't say it listened through that. The stretch ends where it last knew
+// the time, a new one starts after, and what was heard before keeps its time.
+func TestSleepEndsTheStretch(t *testing.T) {
+	steady := &fakeClock{ms: 1_000_000}
+	wall := &fakeClock{ms: 1_000_000}
+	tick := func(ms int64) { steady.ms += ms; wall.ms += ms }
+	h := &heardBuffer{steady: steady.now, wall: wall.now, boot: "boot"}
+	h.setOn(true)
+	h.start("node")
+	tick(1000)
+	h.add(meshproto.HeardPacket{Path: "01"})
+	tick(2000)
+	h.touch() // the last moment the bridge knows it was awake
+	wall.ms += 8 * 3_600_000
+	tick(500)
+	h.add(meshproto.HeardPacket{Path: "02"})
+
+	a, _ := h.next(time.Hour)
+	h.took(a.Seq)
+	b, _ := h.next(time.Hour)
+	awake := int64(1_003_000)
+	if a.From != 1_000_000 || a.To != awake || len(a.Packets) != 1 || a.Packets[0].At != 1_001_000 {
+		t.Fatalf("before the sleep: %+v", a)
+	}
+	woke := awake + 8*3_600_000 + 500
+	if b.From != woke || len(b.Packets) != 1 || b.Packets[0].At != woke || b.Now != woke || b.Boot != a.Boot {
+		t.Fatalf("after the sleep: %+v (woke %d)", b, woke)
+	}
+	// The computer's clock set back, or forward a little, changes nothing.
+	h.took(b.Seq)
+	wall.ms -= 3_600_000
+	tick(10)
+	h.add(meshproto.HeardPacket{})
+	wall.ms += 3_600_000 + 20_000
+	tick(10)
+	h.add(meshproto.HeardPacket{})
+	c, _ := h.next(time.Hour)
+	if c.From != b.To || len(c.Packets) != 2 || c.To != woke+20 {
+		t.Fatalf("after the clock was set: %+v", c)
 	}
 }
 

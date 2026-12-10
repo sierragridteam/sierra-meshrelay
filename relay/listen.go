@@ -3,6 +3,7 @@ package relay
 import (
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -56,16 +57,21 @@ type Push struct {
 type Heard struct {
 	Gateway string
 	Pubkey  string // the node that heard: the gateway's pinned one
-	// Boot names the run of the bridge that reported it. Within one run
-	// consecutive stretches of unbroken listening meet end to end; a new run
-	// starts a new stretch.
+	// Boot names the run of the bridge that reported it and Seq numbers the
+	// message within the run. A bridge sends a message again, unchanged,
+	// until it is acknowledged, and the relay hands each on once; but the
+	// relay forgets what it took when it restarts, so one may come twice.
+	// (Pubkey, Boot, Seq) and a record's place in Packets name a record for
+	// good; its time doesn't, since Skew is estimated anew.
 	Boot string
+	Seq  uint64
 	// From and To bound the stretch, by the relay's clock: the bridge's
 	// times moved by Skew, the relay's estimate of how far the bridge's
 	// clock is from its own. Packets' times (HeardPacket.At, Unix ms) are
-	// moved the same way. The estimate is kept for a bridge run and changes
-	// rarely; when it does, a stretch may overlap the one before or leave a
-	// gap of the change.
+	// moved the same way. The estimate is kept for a bridge run, so the
+	// stretches of unbroken listening within a run meet end to end. It
+	// changes rarely; when it does, a stretch overlaps the one before or
+	// leaves a gap, by the change.
 	From, To time.Time
 	Skew     time.Duration
 	// Lost counts packets received in the stretch that aren't in Packets:
@@ -76,10 +82,13 @@ type Heard struct {
 
 // Listener hears what nodes send on their own. Both methods are called on
 // the goroutine reading that bridge's socket, outside the relay's lock: they
-// may call into the relay, and should return quickly.
+// may call into the relay, and must return quickly (queue the work), since
+// nothing else from that bridge is read meanwhile.
 type Listener interface {
 	Push(Push)
-	Heard(Heard)
+	// Heard takes a batch for good. On an error the relay doesn't
+	// acknowledge it and the bridge sends it again, about every 45 s.
+	Heard(Heard) error
 }
 
 // SetListener sets who hears pushes and heard packets; nil for nobody.
@@ -131,30 +140,71 @@ func (r *Relay) pushLocked(g *gwState, b *bridgeSession, frame []byte) *Push {
 	return p
 }
 
-// heardState is one gateway's bridge's progress through its heard messages.
+// heardState is where one run of a gateway's bridge has got to with its
+// heard messages.
 type heardState struct {
-	boot string // the bridge run the rest is about
-	seq  uint64 // the last message taken
+	seq  uint64    // the last message taken
+	used time.Time // when a message of this run last arrived
 	// skew is the bridge clock's distance from the relay's, as estimated
 	// for this run. A bridge's clock for these never steps, so one estimate
 	// serves a whole run and its windows stay end to end.
 	skew    time.Duration
 	skewSet bool
-	dropped int // messages dropped this run, for the log
+	seen    []time.Duration // the last skewWindow observations
+	dropped int             // messages dropped this run, for the log
+}
+
+// maxHeardRuns is how many bridge runs' states a gateway keeps: two bridges
+// wrongly sharing a token take turns, and each must keep its place.
+const maxHeardRuns = 4
+
+// heardLocked returns the state for a bridge run, making room for it by
+// forgetting the run longest unheard of.
+func (g *gwState) heardLocked(boot string, now time.Time) *heardState {
+	if g.heard == nil {
+		g.heard = map[string]*heardState{}
+	}
+	st := g.heard[boot]
+	if st == nil {
+		if len(g.heard) >= maxHeardRuns {
+			oldest := ""
+			for b, s := range g.heard {
+				if oldest == "" || s.used.Before(g.heard[oldest].used) {
+					oldest = b
+				}
+			}
+			delete(g.heard, oldest)
+		}
+		st = &heardState{}
+		g.heard[boot] = st
+	}
+	st.used = now
+	return st
 }
 
 // Skew estimates. A message's arrival minus its send time is the clock
 // difference plus the time it took to arrive, so the smallest seen is the
-// best. It is lowered when a message shows it too high by skewLower, and
-// reset when one shows the clocks have drifted apart by skewReset.
+// best. The estimate is lowered when a message shows it too high by
+// skewLower. It is raised only when every one of the last skewWindow
+// messages showed it too low by skewRaise: the clocks have drifted, which
+// one message that was slow to arrive doesn't show.
 const (
-	skewLower = 250 * time.Millisecond
-	skewReset = 5 * time.Second
+	skewLower  = 250 * time.Millisecond
+	skewRaise  = time.Second
+	skewWindow = 8
 )
 
 func (h *heardState) estimate(seen time.Duration) time.Duration {
-	if !h.skewSet || seen < h.skew-skewLower || seen > h.skew+skewReset {
+	h.seen = append(h.seen, seen)
+	if len(h.seen) > skewWindow {
+		h.seen = h.seen[1:]
+	}
+	low := slices.Min(h.seen)
+	switch {
+	case !h.skewSet, seen < h.skew-skewLower:
 		h.skew, h.skewSet = seen, true
+	case len(h.seen) == skewWindow && low > h.skew+skewRaise:
+		h.skew = low
 	}
 	return h.skew
 }
@@ -164,13 +214,15 @@ func (h *heardState) estimate(seen time.Duration) time.Duration {
 // a longer claim is cut to this.
 const maxHeardStretch = 7 * 24 * time.Hour
 
-// bridgeHeard takes a heard message. Whatever becomes of it, a message that
-// parses is acknowledged, so the bridge moves on: one the relay can't use
-// would be no more usable sent again.
+// bridgeHeard takes a heard message and acknowledges it once the listener
+// has it. A message the relay can't use is acknowledged too, so the bridge
+// moves on: it would be no more usable sent again. One nobody could take
+// (no listener, or the listener failed) is not: the bridge sends it again.
 func (r *Relay) bridgeHeard(s *bridgeSession, data []byte) {
 	if !s.heard {
 		return
 	}
+	ack := func(seq uint64) { s.conn.sendJSON(meshproto.HeardAck{Type: meshproto.TypeHeardAck, Seq: seq}) }
 	var m heardMsg
 	if json.Unmarshal(data, &m) != nil || m.Seq == 0 || m.Boot == "" || len(m.Boot) > 64 {
 		// Acknowledged if it says which it is, or the bridge would send it
@@ -179,47 +231,40 @@ func (r *Relay) bridgeHeard(s *bridgeSession, data []byte) {
 			Seq uint64 `json:"seq"`
 		}
 		if json.Unmarshal(data, &which) == nil && which.Seq != 0 {
-			s.conn.sendJSON(meshproto.HeardAck{Type: meshproto.TypeHeardAck, Seq: which.Seq})
+			ack(which.Seq)
 		}
 		logging.Warnw(r.ctx, "heard message unreadable", "gateway", s.gateway, "bytes", len(data))
 		return
 	}
-	defer s.conn.sendJSON(meshproto.HeardAck{Type: meshproto.TypeHeardAck, Seq: m.Seq})
 
 	now := r.now()
 	r.mu.Lock()
 	g := r.gws[s.gateway]
-	if g == nil || g.bridge != s {
+	l := r.listener
+	if g == nil || g.bridge != s || l == nil {
 		r.mu.Unlock()
 		return
 	}
-	st := &g.heard
-	if st.boot != m.Boot {
-		*st = heardState{boot: m.Boot}
-	}
+	st := g.heardLocked(m.Boot, now)
 	if m.Seq <= st.seq {
 		r.mu.Unlock()
-		return // sent again: the relay already has it
+		ack(m.Seq) // sent again: the relay already has it
+		return
 	}
-	st.seq = m.Seq
-	l, pinned := r.listener, g.pinned
+	pinned := g.pinned
 	node, okNode := meshproto.NormalizePubkey(m.Node)
 	var h Heard
 	why := ""
-	switch {
-	case l == nil:
-		r.mu.Unlock()
-		return
-	case !okNode || pinned == "" || node != pinned:
+	if !okNode || pinned == "" || node != pinned {
 		// Heard by a node that isn't this gateway's: nobody's.
 		why = "not the gateway's node"
-	default:
-		var ok bool
-		if h, ok = heardFrom(m, now, st); !ok {
-			why = "times don't hold together"
-		}
+	} else if hh, ok := heardFrom(m, now, st); ok {
+		h = hh
+	} else {
+		why = "times don't hold together"
 	}
 	if why != "" {
+		st.seq = m.Seq
 		st.dropped++
 		n := st.dropped
 		r.mu.Unlock()
@@ -227,12 +272,35 @@ func (r *Relay) bridgeHeard(s *bridgeSession, data []byte) {
 			logging.Warnw(r.ctx, "dropped a heard message", "gateway", s.gateway, "why", why,
 				"packets", len(m.Packets), "dropped_this_run", n)
 		}
+		ack(m.Seq)
 		return
 	}
 	r.mu.Unlock()
-	h.Gateway, h.Pubkey, h.Boot = s.gateway, pinned, m.Boot
+
+	h.Gateway, h.Pubkey, h.Boot, h.Seq = s.gateway, pinned, m.Boot, m.Seq
+	if err := safely(func() error { return l.Heard(h) }); err != nil {
+		logging.Warnw(r.ctx, "the listener didn't take a heard message; the bridge will send it again",
+			"gateway", s.gateway, "error", err.Error())
+		return
+	}
+	// Taken: only this goroutine reads this session, so the same message
+	// can't have come again meanwhile.
+	r.mu.Lock()
+	st.seq = max(st.seq, m.Seq)
+	r.mu.Unlock()
 	r.m.heardPackets.Add(int64(len(h.Packets)))
-	l.Heard(h)
+	ack(m.Seq)
+}
+
+// safely runs a listener's method, turning a panic into an error: a
+// listener's bug must not take the bridge's socket down with it.
+func safely(fn func() error) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("listener panicked: %v", p)
+		}
+	}()
+	return fn()
 }
 
 // heardFrom checks a heard message and moves its times to the relay's clock.

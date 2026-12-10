@@ -19,11 +19,12 @@ type listener struct {
 }
 
 func (l *listener) Push(p relay.Push) { l.mu.Lock(); l.pushes = append(l.pushes, p); l.mu.Unlock() }
-func (l *listener) Heard(h relay.Heard) {
+func (l *listener) Heard(h relay.Heard) error {
 	l.mu.Lock()
 	l.heard = append(l.heard, h.Packets...)
 	l.spans++
 	l.mu.Unlock()
+	return nil
 }
 
 // TestLocalListening: with nobody holding a lease, a telemetry push and the
@@ -108,8 +109,7 @@ func TestLocalHeardTailAfterNodeGoes(t *testing.T) {
 				}
 				time.Sleep(5 * time.Millisecond)
 			}
-			goAway(b, node)
-			lr.waitGateway("cabin", "node gone", func(d gatewayDetail) bool { return !connected(d) })
+			goAway(b, node) // the bridge tells the relay at once; the packet goes on the next tick
 			deadline = time.Now().Add(5 * time.Second)
 			for {
 				packets, _ := l.counts()
