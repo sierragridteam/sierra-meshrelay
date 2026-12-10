@@ -478,3 +478,22 @@ func TestHeardNotAcknowledgedWithNobodyToTakeIt(t *testing.T) {
 	assert.Equal(t, uint64(1), l.heard[0].Seq)
 	assert.Equal(t, true, gatewayStatus(h, "gw-a")["online"])
 }
+
+// A stretch that ends on its last packet still does after the move to the
+// relay's clock, whatever fraction of a millisecond the clocks differ by.
+func TestHeardStretchStillHoldsItsLastPacket(t *testing.T) {
+	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	for _, off := range []time.Duration{-1500 * time.Microsecond, -400 * time.Microsecond, 700 * time.Microsecond, 2500 * time.Microsecond} {
+		to := base.UnixMilli()
+		m := heardMsg{From: to - 60_000, To: to, Now: to + 10, Packets: []HeardPacket{
+			{At: to - 60_000, Hash: "0011223344556677", SNR: 5, RSSI: -90},
+			{At: to, Hash: "1011223344556677", SNR: 5, RSSI: -90},
+		}}
+		h, ok := heardFrom(m, time.UnixMilli(m.Now).Add(off), &heardState{})
+		require.True(t, ok)
+		require.Len(t, h.Packets, 2, "skew %v", off)
+		assert.Equal(t, h.From.UnixMilli(), h.Packets[0].At, "skew %v", off)
+		assert.Equal(t, h.To.UnixMilli(), h.Packets[1].At, "skew %v", off)
+		assert.Zero(t, h.Skew%time.Millisecond)
+	}
+}

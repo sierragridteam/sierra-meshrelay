@@ -328,7 +328,10 @@ func heardFrom(m heardMsg, now time.Time, st *heardState) (Heard, bool) {
 		len(m.Packets) > meshproto.MaxHeardPackets {
 		return Heard{}, false
 	}
-	skew := st.estimate(now.Sub(time.UnixMilli(m.Now)))
+	// In whole milliseconds, the unit of every time in the message: moved
+	// by a fraction, a stretch's end could land a millisecond before the
+	// packet it ends on.
+	skew := st.estimate(now.Sub(time.UnixMilli(m.Now))).Truncate(time.Millisecond)
 	m.From = max(m.From, m.To-maxHeardStretch.Milliseconds())
 	h := Heard{From: time.UnixMilli(m.From).Add(skew), To: time.UnixMilli(m.To).Add(skew), Skew: skew, Lost: m.Lost}
 	for i, p := range m.Packets {
