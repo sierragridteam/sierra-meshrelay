@@ -197,7 +197,16 @@ type ChannelRemoveRequest struct {
 	Priority int
 	Channel  string
 	Slot     int // ChannelCheck.Slot of the call that left it
+	// Pubkey is the node the channel was left on (ChannelCheck.Pubkey).
+	// If the gateway now has another node, nothing is read or written and
+	// the error matches ErrWrongNode: on a different radio the same slot
+	// holding the same channel would be its host's own.
+	Pubkey string
 }
+
+// ErrWrongNode means the gateway's node is not the one a removal was asked
+// for. The removal is still owed, on whichever gateway has that node.
+var ErrWrongNode = errors.New("relay: the gateway has a different node")
 
 // ChannelRemoval is what RemoveChannel found.
 type ChannelRemoval struct {
@@ -209,7 +218,8 @@ type ChannelRemoval struct {
 }
 
 // RemoveChannel empties one slot of a gateway's node, under a lease, if and
-// only if it holds the hashtag channel's key. Nothing is transmitted. An
+// only if the node is the one named and the slot holds the hashtag
+// channel's key. Nothing is transmitted. An
 // error means the slot could not be read or written and the removal is
 // still owed.
 func (r *Relay) RemoveChannel(ctx context.Context, req ChannelRemoveRequest) (ChannelRemoval, error) {
@@ -226,6 +236,9 @@ func (r *Relay) RemoveChannel(ctx context.Context, req ChannelRemoveRequest) (Ch
 				return err
 			}
 			res.Pubkey = self.Pubkey
+			if req.Pubkey != "" && self.Pubkey != req.Pubkey {
+				return ErrWrongNode
+			}
 			c, err := s.Channel(ctx, req.Slot)
 			var refused *meshops.RefusedError
 			if errors.As(err, &refused) {

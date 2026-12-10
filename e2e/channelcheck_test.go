@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -56,9 +57,17 @@ func TestChannelCheck(t *testing.T) {
 	})
 	lr.waitGateway("ridge", "ridge listening", func(d gatewayDetail) bool { return connected(d) && rb.Status().SharesHeard })
 
+	// The message is stamped after the channel work and just before the
+	// send command: when the clock is read the channel is already on the
+	// node and nothing has been sent.
 	var willAdd []int
+	var atStamp [][2]int
 	req := relay.ChannelCheckRequest{Gateway: "cabin", Client: "checks", Priority: relay.PriorityBackground,
-		Channel: "#sierra-test", Text: vectorText, Now: vectorClock,
+		Channel: "#sierra-test", Text: vectorText,
+		Now: func() time.Time {
+			atStamp = append(atStamp, [2]int{len(cabinMesh.ChannelCommands()), len(cabinMesh.Sent())})
+			return vectorClock()
+		},
 		WillAdd: func(slot int) error { willAdd = append(willAdd, slot); return nil }}
 
 	// Someone is using the gateway: nothing is sent, and no hash is given.
@@ -83,6 +92,9 @@ func TestChannelCheck(t *testing.T) {
 	}
 	if c.Hash != vectorHash {
 		t.Fatalf("the relay names the packet %s, the vector is %s", c.Hash, vectorHash)
+	}
+	if len(atStamp) != 1 || atStamp[0] != [2]int{1, 0} {
+		t.Fatalf("the clock was read at %v (channel commands, packets sent), want once, after the channel was written and before the send", atStamp)
 	}
 	if name, k := cabinMesh.ChannelAt(1); name != "family" || k != private {
 		t.Fatal("the host's channel was touched")
@@ -241,8 +253,16 @@ func TestChannelCheckLeftOnTheNodeIsRemovedLater(t *testing.T) {
 	if name, _ := mesh.ChannelAt(1); name != "#sierra-test" {
 		t.Fatalf("slot 1 holds %q", name)
 	}
+	// Asked for another node (the gateway's radio was swapped since): nothing is touched.
+	if rm, err := lr.relay.RemoveChannel(context.Background(), relay.ChannelRemoveRequest{Gateway: "cabin", Client: "checks",
+		Channel: "#sierra-test", Slot: c.Slot, Pubkey: strings.Repeat("ab", 32)}); !errors.Is(err, relay.ErrWrongNode) || rm.Removed {
+		t.Fatalf("removal on another node: %+v %v", rm, err)
+	}
+	if name, _ := mesh.ChannelAt(1); name != "#sierra-test" {
+		t.Fatal("a removal meant for another node was carried out")
+	}
 	rm, err := lr.relay.RemoveChannel(context.Background(), relay.ChannelRemoveRequest{Gateway: "cabin", Client: "checks",
-		Priority: relay.PriorityBackground, Channel: "#sierra-test", Slot: c.Slot})
+		Priority: relay.PriorityBackground, Channel: "#sierra-test", Slot: c.Slot, Pubkey: c.Pubkey})
 	if err != nil || !rm.Removed {
 		t.Fatalf("removal: %+v %v", rm, err)
 	}
