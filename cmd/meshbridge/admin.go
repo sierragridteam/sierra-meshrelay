@@ -492,7 +492,7 @@ func cmdAdmin(args []string) (err error) {
 				}
 				pubkey = pick.Pubkey
 			}
-			pw, err := readPassword(in, "Repeater password (guest if it has one; Enter for none): ")
+			pw, err := readPassword(in, "Repeater password (read-only or guest; Enter for none): ")
 			if err != nil {
 				return err
 			}
@@ -502,9 +502,7 @@ func cmdAdmin(args []string) (err error) {
 				return err
 			}
 			fmt.Printf("Shared %s (logged in as %s through %s).\n", res.Repeater.Name, res.Check.Access, res.Check.Gateway)
-			if res.Check.Access == "admin" {
-				fmt.Println("That was the admin password. SIERRA only reads status, so a guest password is enough.")
-			}
+			fmt.Print(accessAdvice(res.Check.Access))
 			return nil
 		case "remove", "rm":
 			if arg(1) == "" {

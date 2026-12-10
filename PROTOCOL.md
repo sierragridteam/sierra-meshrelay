@@ -441,7 +441,7 @@ The relay can't verify a node's identity (the bridge reports it), so the pin gua
 
 ### Shared repeaters: `gateway/repeaters`
 
-A host shares a MeshCore repeater with SIERRA by giving its password (preferably the guest one). The relay then logs in to it over the mesh, through this gateway or any other in range, to read its status. Before sharing, the bridge must tell the host that any SIERRA gateway in range may be used to log in to the repeater.
+A host shares a MeshCore repeater with SIERRA by giving its password (preferably the read-only one, else the guest one). The relay then logs in to it over the mesh, through this gateway or any other in range, to read its status. Before sharing, the bridge must tell the host that any SIERRA gateway in range may be used to log in to the repeater.
 
 | Method & path | Does |
 |---|---|
@@ -451,7 +451,7 @@ A host shares a MeshCore repeater with SIERRA by giving its password (preferably
 | `GET gateway/repeaters` | The repeaters this gateway shared (never the password) |
 | `DELETE gateway/repeaters/<pubkey>` | Stop sharing one this gateway shared; the password is deleted |
 
-`access` is `guest` or `admin`: what the password logged in as. The node's contacts are left as they were: a repeater added as a contact for the check is removed after.
+`access` is `guest`, `read_only` or `admin`: what the password logged in as (the repeater's ACL role: 0 guest, 1 read-only or 2 read-write, 3 admin). `read_only` is the repeater's `ro.password` (firmware 1.19); with it or `admin` the relay can subscribe to the repeater's telemetry pushes, which a guest can't. The node's contacts are left as they were: a repeater added as a contact for the check is removed after.
 
 ### `POST gateway/leave`
 

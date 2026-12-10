@@ -37,6 +37,7 @@ const (
 	cmdSendStatusReq    byte = 27
 	cmdGetContactByKey  byte = 30
 	cmdSendTelemetryReq byte = 39
+	cmdSendBinaryReq    byte = 50
 
 	respOK            byte = 0
 	respErr           byte = 1
@@ -52,6 +53,7 @@ const (
 	pushLoginFail         byte = 0x86
 	pushStatusResponse    byte = 0x87
 	pushTelemetryResponse byte = 0x8B
+	pushBinaryResponse    byte = 0x8C
 )
 
 // Contact types (ADV_TYPE_*).
@@ -418,6 +420,14 @@ func (s *Session) ExportContact(ctx context.Context, pubkey string) ([]byte, err
 // RESP_CODE_SENT with an estimated timeout, and the remote node's answer
 // arrives later as a push carrying the first 6 bytes of its pubkey.
 func (s *Session) meshRequest(ctx context.Context, frame []byte, pk []byte, pushes ...byte) ([]byte, error) {
+	return s.meshExchange(ctx, frame, func(_, f []byte) bool {
+		return len(f) >= 2+pushPrefixLen && bytes.IndexByte(pushes, f[0]) >= 0 && bytes.Equal(f[2:2+pushPrefixLen], pk[:pushPrefixLen])
+	})
+}
+
+// meshExchange sends a request that travels over the mesh and waits for the
+// push that match accepts; match also gets the node's RESP_CODE_SENT.
+func (s *Session) meshExchange(ctx context.Context, frame []byte, match func(sent, f []byte) bool) ([]byte, error) {
 	sent, err := s.call(ctx, frame, respSent)
 	var re *RefusedError
 	if errors.As(err, &re) && re.Code == ErrCodeNotFound {
@@ -433,30 +443,61 @@ func (s *Session) meshRequest(ctx context.Context, frame []byte, pk []byte, push
 		}
 	}
 	wait = min(max(wait, s.MinMeshTimeout), s.MaxMeshTimeout)
-	f, err := s.next(ctx, wait, func(f []byte) bool {
-		return len(f) >= 2+pushPrefixLen && bytes.IndexByte(pushes, f[0]) >= 0 && bytes.Equal(f[2:2+pushPrefixLen], pk[:pushPrefixLen])
-	})
+	f, err := s.next(ctx, wait, func(f []byte) bool { return match(sent, f) })
 	if errors.Is(err, ErrNoReply) {
 		return nil, ErrNoMeshReply
 	}
 	return f, err
 }
 
+// ACL roles a repeater grants (PERM_ACL_*, the low two bits of the login
+// reply's permissions).
+const (
+	RoleGuest     byte = 0
+	RoleReadOnly  byte = 1
+	RoleReadWrite byte = 2
+	RoleAdmin     byte = 3
+)
+
+// Access levels, as Login.Access names them.
+const (
+	AccessGuest    = "guest"
+	AccessReadOnly = "read_only"
+	AccessAdmin    = "admin"
+)
+
 // Login is a successful login to a repeater (or room server).
 type Login struct {
 	Admin bool
-	// Permissions is the ACL role the repeater granted, when its firmware
-	// says (PERM_ACL_*: 1 guest, 2 read-write, 3 admin); 0 if not reported.
+	// Permissions is the ACL byte the repeater granted, when its firmware
+	// says; its low two bits are the role (Role*).
 	Permissions byte
 }
 
-// Access names the login's level: "admin" or "guest".
-func (l Login) Access() string {
-	if l.Admin || l.Permissions&0x03 == 3 {
-		return "admin"
+// Role is the ACL role the login was given.
+func (l Login) Role() byte {
+	if l.Admin {
+		return RoleAdmin
 	}
-	return "guest"
+	return l.Permissions & 0x03
 }
+
+// Access names the login's level: "admin", "read_only" (the repeater's
+// read-only password, firmware 1.19, or a key given that role or
+// read-write) or "guest".
+func (l Login) Access() string {
+	switch l.Role() {
+	case RoleAdmin:
+		return AccessAdmin
+	case RoleReadOnly, RoleReadWrite:
+		return AccessReadOnly
+	}
+	return AccessGuest
+}
+
+// CanSubscribe says whether the role may subscribe to telemetry pushes:
+// read-only and up. A guest may not.
+func (l Login) CanSubscribe() bool { return l.Role() >= RoleReadOnly }
 
 // Login logs in to a repeater in the node's contacts. The password is sent
 // to the repeater encrypted, as every MeshCore app does; it never appears in
@@ -543,13 +584,28 @@ func ParseStatus(b []byte) Status {
 	return s
 }
 
+// minStatusLen is the shortest RepeaterStats a repeater has ever sent (the
+// struct before its later fields were added).
+const minStatusLen = 40
+
 // Status asks a repeater for its status. Guests may ask; log in first.
+//
+// The companion matches a status reply by the sender's key alone, so a
+// telemetry push from the same repeater that arrives while the request is
+// out is handed over as the status (firmware 1.19, companion_radio
+// onContactResponse). A push is a timestamp and a few telemetry values, far
+// shorter than the status struct: such a frame is passed over and the wait
+// goes on. The real reply is then usually lost (the companion has stopped
+// waiting), and the request ends as unanswered.
 func (s *Session) Status(ctx context.Context, pubkey string) (Status, error) {
 	pk, err := decodePubkey(pubkey)
 	if err != nil {
 		return Status{}, err
 	}
-	f, err := s.meshRequest(ctx, append([]byte{cmdSendStatusReq}, pk...), pk, pushStatusResponse)
+	f, err := s.meshExchange(ctx, append([]byte{cmdSendStatusReq}, pk...), func(_, f []byte) bool {
+		return len(f) >= 2+pushPrefixLen+minStatusLen && f[0] == pushStatusResponse &&
+			bytes.Equal(f[2:2+pushPrefixLen], pk[:pushPrefixLen])
+	})
 	if err != nil {
 		return Status{}, err
 	}

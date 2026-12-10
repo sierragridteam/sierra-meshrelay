@@ -49,7 +49,9 @@ CREATE TABLE IF NOT EXISTS repeaters (
 type RepeaterRecord struct {
 	Pubkey string `json:"pubkey"`
 	Name   string `json:"name"`
-	// Access is what the password logged in as: "guest" or "admin".
+	// Access is what the password logged in as: "guest", "read_only" or
+	// "admin" (meshops.Access*). Only read_only and admin can subscribe to
+	// telemetry pushes.
 	Access         string     `json:"access"`
 	AddedByGateway string     `json:"added_by_gateway,omitempty"`
 	AddedByClient  string     `json:"added_by_client,omitempty"`
@@ -298,6 +300,8 @@ type RepeaterCheck struct {
 	// to services that verify adverts, so a repeater whose adverts never
 	// reach the wider mesh (an island) can still be established.
 	Advert []byte `json:"-"`
+	// Subscription is set when the check was asked to subscribe.
+	Subscription *SubscriptionResult `json:"subscription,omitempty"`
 	// PathReset says the node's direct route to the repeater went
 	// unanswered, so the check reset it and flooded instead.
 	PathReset bool `json:"path_reset,omitempty"`
@@ -320,9 +324,42 @@ type CheckRequest struct {
 	// login floods at once: for a link whose direct route just went
 	// unanswered.
 	FloodFirst bool
+	// SkipLogin goes straight to the requests: for a repeater this node
+	// logged in to before, which remembers it until it restarts or needs the
+	// room. One that has forgotten doesn't answer.
+	SkipLogin bool
+	// SkipStatus leaves out the status, telemetry and advert reads: with
+	// Subscribe, a renewal and nothing more.
+	SkipStatus bool
+	// Subscribe, if set, asks the repeater to push its telemetry
+	// (meshops.Subscribe) after the reads. RepeaterCheck.Subscription says
+	// how that went; it fails the check only when it was all that was asked
+	// (SkipStatus).
+	Subscribe *meshops.Subscription
 	// Progress, if set, hears each step: for a person waiting on the check.
 	Progress func(step string)
 }
+
+// Subscription outcomes (RepeaterCheck.Subscription.Outcome).
+const (
+	SubscribeGranted    = "granted"
+	SubscribeNotAllowed = "not_allowed" // logged in as a guest: not asked
+	SubscribeNoReply    = "no_reply"    // no answer: firmware before 1.19, or the request or its answer was lost
+	SubscribeNotGranted = "not_granted" // answered with no lifetime: the repeater has no region to push in
+)
+
+// SubscriptionResult is how a check's subscribe request went.
+type SubscriptionResult struct {
+	Outcome string `json:"outcome"`
+	// ForS is how long the repeater keeps the subscription, in seconds, and
+	// Scope the region it floods a push in without a direct route, when
+	// granted.
+	ForS  int    `json:"for_s,omitempty"`
+	Scope string `json:"scope,omitempty"`
+}
+
+// For is how long the repeater keeps the subscription.
+func (s SubscriptionResult) For() time.Duration { return time.Duration(s.ForS) * time.Second }
 
 // ErrNotKnown means the gateway's node doesn't have the repeater as a
 // contact (CheckRequest.OnlyIfKnown).
@@ -399,32 +436,66 @@ func (r *Relay) CheckRepeater(ctx context.Context, req CheckRequest) (RepeaterCh
 				say("no answer over the node's stored route to the repeater; resetting it and trying again by flood")
 				return true
 			}
-			step = "login"
-			say("logging in to the repeater over the mesh")
-			login, err := s.Login(ctx, pubkey, req.Password)
-			if flood(err) {
-				login, err = s.Login(ctx, pubkey, req.Password)
+			canSubscribe := true // not known without a login; the repeater decides
+			if !req.SkipLogin {
+				step = "login"
+				say("logging in to the repeater over the mesh")
+				login, err := s.Login(ctx, pubkey, req.Password)
+				if flood(err) {
+					login, err = s.Login(ctx, pubkey, req.Password)
+				}
+				if err != nil {
+					return err
+				}
+				res.Access = login.Access()
+				canSubscribe = login.CanSubscribe()
+				if req.SkipStatus {
+					say("logged in as " + res.Access)
+				} else {
+					say("logged in as " + res.Access + "; reading the repeater's status")
+				}
+			} else if !req.SkipStatus {
+				say("reading the repeater's status")
 			}
-			if err != nil {
-				return err
+			if !req.SkipStatus {
+				step = "status"
+				st, err := s.Status(ctx, pubkey)
+				if flood(err) {
+					st, err = s.Status(ctx, pubkey)
+				}
+				if err != nil {
+					return err
+				}
+				res.Status = &st
+				say("reading the repeater's telemetry")
+				if tm, err := s.Telemetry(ctx, pubkey); err == nil {
+					res.Telemetry = &tm
+				}
+				if adv, err := s.ExportContact(ctx, pubkey); err == nil {
+					res.Advert = adv
+				}
 			}
-			res.Access = login.Access()
-			step = "status"
-			say("logged in as " + res.Access + "; reading the repeater's status")
-			st, err := s.Status(ctx, pubkey)
-			if flood(err) {
-				st, err = s.Status(ctx, pubkey)
-			}
-			if err != nil {
-				return err
-			}
-			res.Status = &st
-			say("reading the repeater's telemetry")
-			if tm, err := s.Telemetry(ctx, pubkey); err == nil {
-				res.Telemetry = &tm
-			}
-			if adv, err := s.ExportContact(ctx, pubkey); err == nil {
-				res.Advert = adv
+			if req.Subscribe != nil {
+				step = "subscribe"
+				sub := &SubscriptionResult{Outcome: SubscribeNotAllowed}
+				res.Subscription = sub
+				if canSubscribe {
+					say("asking the repeater to report changes by itself")
+					g, err := s.Subscribe(ctx, pubkey, *req.Subscribe)
+					switch {
+					case err == nil:
+						sub.Outcome, sub.ForS, sub.Scope = SubscribeGranted, int(g.For/time.Second), g.Scope
+					case stderrors.Is(err, meshops.ErrNotGranted):
+						sub.Outcome = SubscribeNotGranted
+					case stderrors.Is(err, meshops.ErrNoMeshReply):
+						sub.Outcome = SubscribeNoReply
+						if req.SkipStatus {
+							return err // a renewal that went unanswered says nothing else
+						}
+					default:
+						return err
+					}
+				}
 			}
 			step = ""
 			return nil

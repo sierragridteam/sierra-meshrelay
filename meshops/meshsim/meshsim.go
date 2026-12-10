@@ -19,6 +19,15 @@ type Repeater struct {
 	Name          string
 	AdminPassword string
 	GuestPassword string
+	// ROPassword is the read-only password (firmware 1.19 "ro.password");
+	// "" means none is set, as on a repeater out of the box.
+	ROPassword string
+	// NoSubscribe makes it firmware before 1.19: a subscribe request gets no
+	// answer.
+	NoSubscribe bool
+	// Region is its default region. Without one it refuses a subscription
+	// (no scope to push in).
+	Region string
 	// Unreachable repeaters never answer over the mesh.
 	Unreachable bool
 	BatteryMV   uint16
@@ -37,6 +46,14 @@ type Node struct {
 	clock     time.Duration     // offset from the real clock
 	lastSent  uint32            // last request timestamp (getCurrentTimeUnique)
 	lastLogin map[string]uint32 // per repeater: the newest login timestamp it accepted
+	roles     map[string]byte   // per repeater: the role this node is logged in with
+	subs      map[string]*sub   // per repeater: this node's telemetry subscription
+	// pendingStatus is the repeater the companion awaits a status reply
+	// from. Like the firmware it matches by sender alone, so a push from
+	// that repeater is taken for the reply.
+	pendingStatus string
+	reqTag        uint32
+	out           func([]byte) // where frames the node sends on its own go
 
 	// MaxContacts is the contacts table size (default 100).
 	MaxContacts int
@@ -44,6 +61,17 @@ type Node struct {
 	MeshDelay time.Duration
 
 	Logins, StatusReqs, TelemetryReqs int
+	Subscribes, Pushes                int
+}
+
+// sub is a telemetry subscription held by a repeater for this node.
+type sub struct {
+	tag     [4]byte
+	expires time.Time
+	voltage uint16 // thresholds in LPP units (0.01 V, 0.1 °C); 0: not watched
+	temp    uint16
+	lastV   uint16 // what the last push (or the subscribe) carried
+	lastT   int16
 }
 
 type contact struct {
@@ -58,7 +86,8 @@ type contact struct {
 // New returns a node that has heard the given repeaters' adverts (they are in
 // its contacts) and can reach them.
 func New(heard ...*Repeater) *Node {
-	n := &Node{repeaters: map[string]*Repeater{}, lastLogin: map[string]uint32{}, MaxContacts: 100,
+	n := &Node{repeaters: map[string]*Repeater{}, lastLogin: map[string]uint32{}, roles: map[string]byte{},
+		subs: map[string]*sub{}, MaxContacts: 100,
 		MeshDelay: 20 * time.Millisecond}
 	for _, r := range heard {
 		n.AddInRange(r)
@@ -102,6 +131,65 @@ func (n *Node) Update(pubkey string, fn func(*Repeater)) {
 	if r := n.repeaters[pubkey]; r != nil {
 		fn(r)
 	}
+}
+
+// Restart restarts a repeater: it forgets who was logged in with a shared
+// password and every subscription, as the firmware keeps both in memory.
+func (n *Node) Restart(pubkey string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	delete(n.roles, pubkey)
+	delete(n.subs, pubkey)
+}
+
+// Subscribed reports whether a repeater holds a live subscription for this
+// node, and its tag.
+func (n *Node) Subscribed(pubkey string) ([4]byte, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	s := n.subs[pubkey]
+	if s == nil || !time.Now().Add(n.clock).Before(s.expires) {
+		return [4]byte{}, false
+	}
+	return s.tag, true
+}
+
+// Tick is a repeater's once-a-minute look at its sensors: each one with a
+// live subscription whose watched value moved past its threshold sends a
+// push, which the node hands on as PUSH_CODE_BINARY_RESPONSE (or, while it
+// awaits a status reply from that repeater, as that reply). It returns how
+// many were sent.
+func (n *Node) Tick() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	sent := 0
+	for pk, s := range n.subs {
+		r := n.repeaters[pk]
+		if r == nil || r.Unreachable || n.out == nil || !time.Now().Add(n.clock).Before(s.expires) {
+			continue
+		}
+		v, t := r.lppValues()
+		moved := func(a, b int, min uint16) bool { return min > 0 && max(a-b, b-a) > int(min) }
+		if !moved(int(v), int(s.lastV), s.voltage) && !moved(int(t), int(s.lastT), s.temp) {
+			continue
+		}
+		s.lastV, s.lastT = v, t
+		body := binary.LittleEndian.AppendUint32(nil, n.now())
+		body = append(body, r.lpp()...)
+		var f []byte
+		if n.pendingStatus == pk {
+			n.pendingStatus = ""
+			raw, _ := hex.DecodeString(pk)
+			f = append(append([]byte{0x87, 0}, raw[:6]...), body...)
+		} else {
+			f = append(append([]byte{0x8C, 0}, s.tag[:]...), body...)
+		}
+		n.Pushes++
+		sent++
+		out := n.out
+		time.AfterFunc(n.MeshDelay, func() { out(f) })
+	}
+	return sent
 }
 
 // SetUnreachable makes a repeater in range stop (or start) answering.
@@ -162,6 +250,7 @@ func (n *Node) Handle(f []byte, reply func([]byte)) bool {
 		return hex.EncodeToString(f[off : off+32]), true
 	}
 	errFrame := func(code byte) { reply([]byte{1, code}) }
+	n.out = reply
 	switch f[0] {
 	case 4: // GET_CONTACTS
 		reply(binary.LittleEndian.AppendUint32([]byte{2}, uint32(len(n.contacts))))
@@ -262,9 +351,14 @@ func (n *Node) Handle(f []byte, reply func([]byte)) bool {
 			case ts <= n.lastLogin[pk]: // the repeater's replay protection: no answer
 				return true
 			case pw == r.AdminPassword && pw != "":
-				push = append(append([]byte{0x85, 1}, prefix...), 0, 0, 0, 0, 3, 1)
+				push = append(append([]byte{0x85, 1}, prefix...), 0, 0, 0, 0, 3, 2)
+				n.roles[pk] = 3
+			case pw == r.ROPassword && pw != "" && !r.NoSubscribe:
+				push = append(append([]byte{0x85, 0}, prefix...), 0, 0, 0, 0, 1, 2)
+				n.roles[pk] = 1
 			case pw == r.GuestPassword:
-				push = append(append([]byte{0x85, 0}, prefix...), 0, 0, 0, 0, 1, 1)
+				push = append(append([]byte{0x85, 0}, prefix...), 0, 0, 0, 0, 0, 2)
+				n.roles[pk] = 0
 			default:
 				push = append([]byte{0x86, 0}, prefix...)
 			}
@@ -274,16 +368,88 @@ func (n *Node) Handle(f []byte, reply func([]byte)) bool {
 		case 27:
 			n.StatusReqs++
 			push = append(append([]byte{0x87, 0}, prefix...), r.stats()...)
+			n.pendingStatus = pk
+			delay := n.MeshDelay
+			time.AfterFunc(delay, func() {
+				n.mu.Lock()
+				waiting := n.pendingStatus == pk
+				if waiting {
+					n.pendingStatus = ""
+				}
+				n.mu.Unlock()
+				if waiting { // else a push was taken for it, and this one is nobody's
+					reply(push)
+				}
+			})
+			return true
 		case 39:
 			n.TelemetryReqs++
 			push = append(append([]byte{0x8B, 0}, prefix...), r.lpp()...)
 		}
 		delay := n.MeshDelay
 		time.AfterFunc(delay, func() { reply(push) })
+	case 50: // SEND_BINARY_REQ: pubkey, then the request
+		pk, ok := pkAt(1)
+		ci := n.find(pk)
+		if !ok || ci < 0 || len(f) < 34 {
+			errFrame(2)
+			return true
+		}
+		flood := n.contacts[ci].path == 0xFF
+		n.reqTag++
+		tag := binary.LittleEndian.AppendUint32(nil, n.reqTag)
+		reply(binary.LittleEndian.AppendUint32(append([]byte{6, b2u(flood)}, tag...), 500))
+		r := n.repeaters[pk]
+		if r == nil || r.Unreachable || n.contacts[ci].stale {
+			return true
+		}
+		if flood {
+			n.contacts[ci].path = 1
+		}
+		req := f[33:]
+		role, in := n.roles[pk]
+		if r.NoSubscribe || !in || role < 1 {
+			return true // unknown to old firmware, and not for a guest: no answer
+		}
+		var resp []byte
+		switch req[0] {
+		case 8: // SUBSCRIBE: tag(4), secs(2), reserved, thresholds length, thresholds
+			n.Subscribes++
+			resp = make([]byte, 4) // no lifetime: refused
+			if len(req) >= 9 && r.Region != "" && int(req[8]) >= 3 && int(req[8]) <= 14 && len(req) >= 9+int(req[8]) {
+				secs := min(binary.LittleEndian.Uint16(req[5:]), 3600)
+				s := &sub{expires: time.Now().Add(n.clock).Add(time.Duration(secs) * time.Second)}
+				copy(s.tag[:], req[1:5])
+				for d := req[9 : 9+int(req[8])]; len(d) >= 4; d = d[4:] {
+					switch {
+					case d[0] == 1 && d[1] == 116:
+						s.voltage = binary.BigEndian.Uint16(d[2:])
+					case d[0] == 1 && d[1] == 103:
+						s.temp = binary.BigEndian.Uint16(d[2:])
+					}
+				}
+				s.lastV, s.lastT = r.lppValues()
+				n.subs[pk] = s
+				resp = append(binary.LittleEndian.AppendUint16(nil, secs), 0, 0)
+				resp = append(resp, r.Region...)
+			}
+		case 9: // UNSUBSCRIBE
+			delete(n.subs, pk)
+			resp = make([]byte, 8)
+		default:
+			return true
+		}
+		push := append(append([]byte{0x8C, 0}, tag...), resp...)
+		time.AfterFunc(n.MeshDelay, func() { reply(push) })
 	default:
 		return false
 	}
 	return true
+}
+
+// lppValues is the repeater's voltage (0.01 V) and temperature (0.1 °C).
+func (r *Repeater) lppValues() (uint16, int16) {
+	return uint16(float64(r.BatteryMV) / 10), int16(r.TempC * 10)
 }
 
 func (r *Repeater) stats() []byte {
@@ -301,8 +467,8 @@ func (r *Repeater) stats() []byte {
 }
 
 func (r *Repeater) lpp() []byte {
-	v := uint16(float64(r.BatteryMV) / 10)
-	t := uint16(int16(r.TempC * 10))
+	v, ti := r.lppValues()
+	t := uint16(ti)
 	return []byte{1, 116, byte(v >> 8), byte(v), 1, 103, byte(t >> 8), byte(t)}
 }
 
