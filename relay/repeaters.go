@@ -402,7 +402,9 @@ func (r *Relay) CheckRepeater(ctx context.Context, req CheckRequest) (RepeaterCh
 			c, err := s.Contact(ctx, pubkey)
 			kept := true // the node has the repeater as a contact of its own
 			switch {
-			case stderrors.Is(err, meshops.ErrNotFound) && req.OnlyIfKnown:
+			case stderrors.Is(err, meshops.ErrNotFound) && (req.OnlyIfKnown || req.SkipLogin && req.SkipStatus):
+				// A bare renewal through a node that doesn't keep the
+				// repeater has nothing to ask: it wouldn't subscribe.
 				return ErrNotKnown
 			case stderrors.Is(err, meshops.ErrNotFound):
 				say("adding the repeater to the node's contacts for the check (removed after)")
@@ -478,7 +480,10 @@ func (r *Relay) CheckRepeater(ctx context.Context, req CheckRequest) (RepeaterCh
 					// A push took the reply's place: the route works. Once more.
 					st, err = s.Status(ctx, pubkey)
 				}
-				if flood(err) {
+				// Unanswered without a login, the likelier cause is a repeater
+				// that restarted and forgot the node: leave the route alone
+				// and let the caller log in.
+				if !req.SkipLogin && flood(err) {
 					st, err = s.Status(ctx, pubkey)
 				}
 				if err != nil {

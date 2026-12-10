@@ -181,6 +181,52 @@ func TestTelemetryPushEndToEnd(t *testing.T) {
 	}
 }
 
+// A bare renewal through a node that doesn't keep the repeater asks
+// nothing and says so; it isn't a success.
+func TestBareRenewalNeedsTheContact(t *testing.T) {
+	lr := startRelay(t, withSecretKey)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rpt := &meshsim.Repeater{Pubkey: hexKey("d"), Name: "Peak", ROPassword: "ro", Region: "COA", BatteryMV: 4100}
+	mesh := meshsim.New()
+	mesh.AddInRange(rpt)
+	startBridge(t, lr, "cabin", lr.createGateway("cabin"), startMeshNode(t, "cabin", mesh))
+	lr.waitGateway("cabin", "online", connected)
+	_, err := lr.relay.CheckRepeater(ctx, relay.CheckRequest{Gateway: "cabin", Client: "telemetry", Pubkey: rpt.Pubkey, Password: "ro",
+		SkipLogin: true, SkipStatus: true,
+		Subscribe: &meshops.Subscription{Tag: [4]byte{1, 2, 3, 4}, Deltas: []meshops.Delta{meshops.VoltageDelta(0.05)}}})
+	if !errors.Is(err, relay.ErrNotKnown) || mesh.HasContact(rpt.Pubkey) {
+		t.Fatalf("bare renewal with no contact: %v", err)
+	}
+}
+
+// A status read without a login that goes unanswered doesn't reset the
+// route or flood: the repeater has more likely forgotten the node.
+func TestUnansweredStatusWithoutLoginDoesNotFlood(t *testing.T) {
+	lr := startRelay(t, withSecretKey)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	rpt := &meshsim.Repeater{Pubkey: hexKey("d"), Name: "Peak", GuestPassword: "g", BatteryMV: 4100}
+	mesh := meshsim.New(rpt)
+	startBridge(t, lr, "cabin", lr.createGateway("cabin"), startMeshNode(t, "cabin", mesh))
+	lr.waitGateway("cabin", "online", connected)
+	req := relay.CheckRequest{Gateway: "cabin", Client: "telemetry", Pubkey: rpt.Pubkey, Password: "g", OnlyIfKnown: true}
+	if _, err := lr.relay.CheckRepeater(ctx, req); err != nil { // learns the direct route
+		t.Fatal(err)
+	}
+	mesh.SetUnreachable(rpt.Pubkey, true)
+	req.SkipLogin = true
+	res, err := lr.relay.CheckRepeater(ctx, req)
+	if !errors.Is(err, meshops.ErrNoMeshReply) || res.PathReset {
+		t.Fatalf("%v; path reset %v", err, res.PathReset)
+	}
+	// With a login it does, as before.
+	req.SkipLogin = false
+	if res, err = lr.relay.CheckRepeater(ctx, req); !errors.Is(err, meshops.ErrNoMeshReply) || !res.PathReset {
+		t.Fatalf("with a login: %v; path reset %v", err, res.PathReset)
+	}
+}
+
 // A read-only password means nothing to firmware before 1.19: the login is
 // refused, and the check says so.
 func TestReadOnlyPasswordOnOldFirmware(t *testing.T) {
