@@ -32,6 +32,12 @@ type ChannelCheckRequest struct {
 	// a removal is owed before anything is on the node. An error from it
 	// stops the check with nothing written or sent.
 	WillAdd func(slot int) error
+	// KeepChannel leaves a channel this call writes on the node instead of
+	// taking it off after the send (see SendChannelCheck for what each
+	// costs the host). WillAdd is called all the same, and the result has
+	// ChannelLeft and ChannelKept: the caller still owes a removal, for the
+	// day the checks stop.
+	KeepChannel bool
 	// Now is the clock the message is stamped by; nil for the relay's.
 	Now func() time.Time
 }
@@ -59,9 +65,14 @@ type ChannelCheck struct {
 	// to an empty slot for this send.
 	ChannelAdded bool
 	// ChannelLeft says the channel this call added is still on the node, or
-	// may be: taking it off again failed, or the lease ended first. Set on
-	// success and on error alike. The caller owes a RemoveChannel on Slot.
+	// may be: it was kept on request, taking it off again failed, or the
+	// lease ended first. Set on success and on error alike. The caller owes
+	// a RemoveChannel on Slot. With ChannelAdded false the write was never
+	// answered: the channel may be there, and if it is, nothing tells it
+	// from one the host puts in that slot later (RemoveChannel's Confirmed).
 	ChannelLeft bool
+	// ChannelKept says it was left because KeepChannel asked.
+	ChannelKept bool
 	// MaybeSent, on an error, says the send command had gone to the node
 	// when things went wrong (a timeout, a lease that ended), so the node may
 	// have transmitted. MaybeHash and MaybeSentAt are what the packet would
@@ -81,12 +92,22 @@ var ErrNoFreeChannel = meshops.ErrNoFreeChannel
 //
 // A node whose host already has the channel (the same key, under any name)
 // sends on it and is left exactly as it was. Otherwise the channel is
-// written to an empty slot, the message is sent, and the slot is written
-// back to empty before the lease is given up: the channel is on the node
-// only for its own send, so the node never takes in other radios' checks as
-// messages for its host. If the slot can't be emptied (the lease ended, the
-// node stopped answering), ChannelLeft says so and the caller must call
-// RemoveChannel later.
+// written to an empty slot and the message is sent. Then, by KeepChannel:
+//
+//   - false (transient): the slot is written back to empty before the lease
+//     is given up, so the node never takes in other radios' checks as
+//     messages for its host. The cost is two writes per check, and the
+//     firmware answers every channel write by deleting and rewriting the
+//     node's whole channel file: a node that resets in the middle of one
+//     can lose its host's channels.
+//   - true (resident): the channel stays. One rewrite of the channel file,
+//     ever. The cost is that the node decrypts every check any other radio
+//     sends on the channel into its 16-entry offline message queue, which
+//     can push out the host's own unread channel messages, and tells the
+//     host's app a message is waiting each time.
+//
+// Either way the caller owes a removal while ChannelLeft is set (the slot
+// could not be emptied, or was kept): RemoveChannel.
 //
 // One packet is transmitted (a flood, which repeaters carry on). Nothing is
 // transmitted when it returns an error and MaybeSent is false (ErrBusy, an
@@ -160,7 +181,9 @@ func (r *Relay) SendChannelCheck(ctx context.Context, req ChannelCheckRequest) (
 			} else if errors.As(sendErr, &refused) {
 				res.MaybeSent, res.MaybeHash, res.MaybeSentAt = false, "", time.Time{}
 			}
-			if added {
+			if added && req.KeepChannel {
+				res.ChannelKept = true
+			} else if added {
 				// The packet is already built and queued in the node; taking
 				// the channel off again doesn't stop it.
 				if err := s.ClearChannel(ctx, idx); err != nil {
@@ -202,6 +225,12 @@ type ChannelRemoveRequest struct {
 	// the error matches ErrWrongNode: on a different radio the same slot
 	// holding the same channel would be its host's own.
 	Pubkey string
+	// Confirmed says the node answered OK when the channel was written
+	// (ChannelCheck.ChannelAdded). Without it the slot is only read: if it
+	// holds the channel, that may be the write that was never answered or
+	// one the host made since, and a host's channel is never cleared on a
+	// guess. The answer then has Present and Removed false.
+	Confirmed bool
 }
 
 // ErrWrongNode means the gateway's node is not the one a removal was asked
@@ -212,14 +241,17 @@ var ErrWrongNode = errors.New("relay: the gateway has a different node")
 type ChannelRemoval struct {
 	Pubkey string // the node
 	// Removed says the slot held the channel and is now empty. False with a
-	// nil error means the slot didn't hold it (it was never written, or
-	// someone has changed the slot since): nothing was written.
+	// nil error means nothing was written: the slot didn't hold it (it was
+	// never written, or someone has changed the slot since), or it does
+	// (Present) and the request was not Confirmed.
 	Removed bool
+	// Present says the slot holds the channel's key and was left alone.
+	Present bool
 }
 
 // RemoveChannel empties one slot of a gateway's node, under a lease, if and
-// only if the node is the one named and the slot holds the hashtag
-// channel's key. Nothing is transmitted. An
+// only if the node is the one named, the slot holds the hashtag channel's
+// key, and the write that put it there was Confirmed. Nothing is transmitted. An
 // error means the slot could not be read or written and the removal is
 // still owed.
 func (r *Relay) RemoveChannel(ctx context.Context, req ChannelRemoveRequest) (ChannelRemoval, error) {
@@ -240,9 +272,11 @@ func (r *Relay) RemoveChannel(ctx context.Context, req ChannelRemoveRequest) (Ch
 				return ErrWrongNode
 			}
 			c, err := s.Channel(ctx, req.Slot)
+			// Only "no such slot" says the channel isn't there. Any other
+			// refusal says nothing about the slot, and the removal stays owed.
 			var refused *meshops.RefusedError
-			if errors.As(err, &refused) {
-				done = true // not a slot of this node
+			if errors.As(err, &refused) && refused.Code == meshops.ErrCodeNotFound {
+				done = true
 				return nil
 			}
 			if err != nil {
@@ -250,6 +284,12 @@ func (r *Relay) RemoveChannel(ctx context.Context, req ChannelRemoveRequest) (Ch
 			}
 			if c.Key != key {
 				done = true
+				return nil
+			}
+			if !req.Confirmed {
+				done, res.Present = true, true
+				logging.Warnw(r.ctx, "Channel check: a slot holds the check channel and the write that may have put it there was never answered; left alone",
+					"gateway", req.Gateway, "slot", req.Slot, "channel", req.Channel)
 				return nil
 			}
 			if err := s.ClearChannel(ctx, req.Slot); err != nil {

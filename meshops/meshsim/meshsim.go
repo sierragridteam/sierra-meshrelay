@@ -58,12 +58,13 @@ type Node struct {
 	// that repeater is taken for the reply.
 	pendingStatus string
 	reqTag        uint32
-	out           func([]byte) // where frames the node sends on its own go
-	name          string       // the node's own name, put in front of channel messages
-	lose, mute    map[byte]int // commands to drop, or to act on without answering
-	got           [][]byte     // the channel commands received (3, 32), as sent
-	channels      []channel    // channel slots; an empty one has no name and a zero key
-	sent          [][]byte     // packets the node transmitted for channel messages
+	out           func([]byte)  // where frames the node sends on its own go
+	name          string        // the node's own name, put in front of channel messages
+	lose, mute    map[byte]int  // commands to drop, or to act on without answering
+	refuse        map[byte]byte // commands to refuse once, with this error code
+	got           [][]byte      // the channel commands received (3, 32), as sent
+	channels      []channel     // channel slots; an empty one has no name and a zero key
+	sent          [][]byte      // packets the node transmitted for channel messages
 
 	// MaxContacts is the contacts table size (default 100).
 	MaxContacts int
@@ -112,6 +113,17 @@ func (n *Node) Mute(cmd byte, times int) {
 		n.mute = map[byte]int{}
 	}
 	n.mute[cmd] = times
+}
+
+// Refuse makes the node answer the next command of this code with an error
+// frame carrying code, without acting on it.
+func (n *Node) Refuse(cmd, code byte) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.refuse == nil {
+		n.refuse = map[byte]byte{}
+	}
+	n.refuse[cmd] = code
 }
 
 // ChannelCommands returns the channel commands the node has received
@@ -362,6 +374,11 @@ func (n *Node) Handle(f []byte, reply func([]byte)) bool {
 		return true
 	}
 	n.out = reply
+	if code, ok := n.refuse[f[0]]; ok {
+		delete(n.refuse, f[0])
+		reply([]byte{1, code})
+		return true
+	}
 	if n.mute[f[0]] > 0 {
 		n.mute[f[0]]--
 		reply = func([]byte) {}

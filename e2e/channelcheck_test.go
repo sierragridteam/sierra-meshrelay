@@ -253,6 +253,13 @@ func TestChannelCheckLeftOnTheNodeIsRemovedLater(t *testing.T) {
 	if name, _ := mesh.ChannelAt(1); name != "#sierra-test" {
 		t.Fatalf("slot 1 holds %q", name)
 	}
+	// The node refuses to read the slot for a reason other than "no such
+	// slot": that says nothing of the channel, and the removal stays owed.
+	mesh.Refuse(31, 4)
+	if rm, err := lr.relay.RemoveChannel(context.Background(), relay.ChannelRemoveRequest{Gateway: "cabin", Client: "checks",
+		Channel: "#sierra-test", Slot: c.Slot, Pubkey: c.Pubkey, Confirmed: true}); err == nil || rm.Removed {
+		t.Fatalf("a refused read settled the removal: %+v %v", rm, err)
+	}
 	// Asked for another node (the gateway's radio was swapped since): nothing is touched.
 	if rm, err := lr.relay.RemoveChannel(context.Background(), relay.ChannelRemoveRequest{Gateway: "cabin", Client: "checks",
 		Channel: "#sierra-test", Slot: c.Slot, Pubkey: strings.Repeat("ab", 32)}); !errors.Is(err, relay.ErrWrongNode) || rm.Removed {
@@ -262,7 +269,7 @@ func TestChannelCheckLeftOnTheNodeIsRemovedLater(t *testing.T) {
 		t.Fatal("a removal meant for another node was carried out")
 	}
 	rm, err := lr.relay.RemoveChannel(context.Background(), relay.ChannelRemoveRequest{Gateway: "cabin", Client: "checks",
-		Priority: relay.PriorityBackground, Channel: "#sierra-test", Slot: c.Slot, Pubkey: c.Pubkey})
+		Priority: relay.PriorityBackground, Channel: "#sierra-test", Slot: c.Slot, Pubkey: c.Pubkey, Confirmed: c.ChannelAdded})
 	if err != nil || !rm.Removed {
 		t.Fatalf("removal: %+v %v", rm, err)
 	}
@@ -335,5 +342,62 @@ func TestChannelCheckErrorsSayWhetherTheNodeMayHaveSent(t *testing.T) {
 	mesh.SetChannelSlots(1)
 	if c, err = lr.relay.SendChannelCheck(context.Background(), req); !errors.Is(err, relay.ErrNoFreeChannel) || c.MaybeSent || c.ChannelLeft {
 		t.Fatalf("one-slot node: %+v %v", c, err)
+	}
+}
+
+// KeepChannel: the channel is written once and stays. The caller is still
+// told a removal is owed, and a later confirmed removal takes it off.
+func TestChannelCheckKeepsTheChannelWhenAsked(t *testing.T) {
+	lr, mesh, req := checkNode(t, "Cabin Node")
+	req.KeepChannel = true
+	var recorded []int
+	req.WillAdd = func(slot int) error { recorded = append(recorded, slot); return nil }
+	c, err := lr.relay.SendChannelCheck(context.Background(), req)
+	if err != nil || c.Hash != vectorHash || !c.ChannelAdded || !c.ChannelLeft || !c.ChannelKept || c.Slot != 1 || len(recorded) != 1 {
+		t.Fatalf("check %+v %v, recorded %v", c, err, recorded)
+	}
+	if name, _ := mesh.ChannelAt(1); name != "#sierra-test" {
+		t.Fatalf("slot 1 holds %q", name)
+	}
+	// The next check finds it: nothing more is written to the node.
+	n := len(mesh.ChannelCommands())
+	req.Text = "sierra check 00000002"
+	c2, err := lr.relay.SendChannelCheck(context.Background(), req)
+	if err != nil || c2.ChannelAdded || c2.ChannelLeft || c2.ChannelKept || len(recorded) != 1 {
+		t.Fatalf("second check %+v %v", c2, err)
+	}
+	for _, cmd := range mesh.ChannelCommands()[n:] {
+		if cmd[0] == 32 {
+			t.Fatalf("the channel was written again: %x", cmd)
+		}
+	}
+	rm, err := lr.relay.RemoveChannel(context.Background(), relay.ChannelRemoveRequest{Gateway: "cabin", Client: "checks",
+		Channel: "#sierra-test", Slot: c.Slot, Pubkey: c.Pubkey, Confirmed: true})
+	if err != nil || !rm.Removed {
+		t.Fatalf("removal: %+v %v", rm, err)
+	}
+	if name, _ := mesh.ChannelAt(1); name != "" {
+		t.Fatalf("slot 1 after the removal: %q", name)
+	}
+}
+
+// A write that was never answered, and the channel is in that slot: it may
+// be ours or the host's, so it is left alone and reported as present.
+func TestRemoveChannelLeavesAnUnconfirmedChannel(t *testing.T) {
+	lr, mesh, _ := checkNode(t, "Cabin Node")
+	key, _ := meshproto.HashtagChannelKey("#sierra-test")
+	mesh.PutChannel(3, "#sierra-test", key)
+	rm, err := lr.relay.RemoveChannel(context.Background(), relay.ChannelRemoveRequest{Gateway: "cabin", Client: "checks",
+		Channel: "#sierra-test", Slot: 3})
+	if err != nil || rm.Removed || !rm.Present {
+		t.Fatalf("removal: %+v %v", rm, err)
+	}
+	if name, k := mesh.ChannelAt(3); name != "#sierra-test" || k != key {
+		t.Fatal("an unconfirmed channel was cleared")
+	}
+	// A slot the node doesn't have: not there, nothing owed.
+	if rm, err = lr.relay.RemoveChannel(context.Background(), relay.ChannelRemoveRequest{Gateway: "cabin", Client: "checks",
+		Channel: "#sierra-test", Slot: 200, Confirmed: true}); err != nil || rm.Removed || rm.Present {
+		t.Fatalf("removal past the last slot: %+v %v", rm, err)
 	}
 }
