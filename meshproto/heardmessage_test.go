@@ -28,9 +28,9 @@ func mustPayload(t *testing.T, key [ChannelKeySize]byte, ts uint32, sender, text
 
 func channels(t *testing.T, names ...string) HeardChannels {
 	t.Helper()
-	c, refused := NewHeardChannels(names)
-	if len(refused) != 0 {
-		t.Fatalf("refused %q", refused)
+	c, notPublic, pastLimit := NewHeardChannels(names)
+	if len(notPublic)+len(pastLimit) != 0 {
+		t.Fatalf("refused %q %q", notPublic, pastLimit)
 	}
 	return c
 }
@@ -222,27 +222,44 @@ func TestOnlyPlainTextIsRead(t *testing.T) {
 	if m != nil && !m.Valid() {
 		t.Error("what is read must be valid")
 	}
+	// So are the characters that hide or rearrange what a reader sees: a
+	// right-to-left override, a zero-width space, a byte order mark, a soft
+	// hyphen. A line or paragraph separator becomes a space.
+	m = read(plainText(9, 0, "An\u200bn\u202e: pay \u202eeno\u202c to\u2028bob\u2029now\ufeff \u00adok \U0001f525"))
+	if m == nil || m.Sender != "Ann" || m.Text != "pay eno to bob now ok \U0001f525" || !m.Valid() {
+		t.Error("format characters and separators not left out")
+	}
+	if read(plainText(9, 0, "\u202e\u200b: hi")) != nil || read(plainText(9, 0, "Ann: \u200b\u2028")) != nil {
+		t.Error("a name or a text of nothing visible was read")
+	}
 }
 
 func TestNewHeardChannels(t *testing.T) {
-	c, refused := NewHeardChannels([]string{"Public", "#fire", "Public", "#fire", "#sierrahwy4"})
-	if got := strings.Join(c.Names(), ","); got != "Public,#fire,#sierrahwy4" || len(refused) != 0 {
+	c, refused, past := NewHeardChannels([]string{"Public", "#fire", "Public", "#fire", "#sierrahwy4"})
+	if got := strings.Join(c.Names(), ","); got != "Public,#fire,#sierrahwy4" || len(refused)+len(past) != 0 {
 		t.Fatalf("%s, refused %q", got, refused)
 	}
 	// No name leads to a key that isn't a public channel's.
 	bad := []string{"", "public", "PUBLIC", "fire", "#", "# fire", "#a b", "#a\x00", "#a\nb", "#\xff",
-		"8b3387e9c5cdea6ac9e5edbaa115cd72", "izOH6cXN6mrJ5e26oRXNcg==", "Family", "#" + strings.Repeat("x", 31)}
-	c, refused = NewHeardChannels(bad)
-	if len(c.Names()) != 0 || len(refused) != len(bad) {
+		"8b3387e9c5cdea6ac9e5edbaa115cd72", "izOH6cXN6mrJ5e26oRXNcg==", "Family", "#" + strings.Repeat("x", 31),
+		// Names that would look like another: text reversed, a zero-width
+		// space, a line separator, a soft hyphen, a byte order mark.
+		"#fire\u202e", "#\u202eerif", "#fi\u200bre", "#fire\u2028", "#fire\u2029", "#fi\u00adre", "\ufeff#fire", "Public\u200b"}
+	c, refused, past = NewHeardChannels(bad)
+	if len(c.Names()) != 0 || len(refused) != len(bad) || len(past) != 0 {
 		t.Fatalf("took %q of %q", c.Names(), bad)
+	}
+	// Other scripts and emoji are names like any other.
+	if c, refused, _ = NewHeardChannels([]string{"#caf\u00e9", "#\u706b", "#\U0001f525"}); len(c.Names()) != 3 || len(refused) != 0 {
+		t.Fatalf("refused %q", refused)
 	}
 	var many []string
 	for i := range MaxHeardChannels + 3 {
 		many = append(many, fmt.Sprintf("#c%d", i))
 	}
-	c, refused = NewHeardChannels(many)
-	if len(c.Names()) != MaxHeardChannels || len(refused) != 3 {
-		t.Fatalf("took %d, refused %d", len(c.Names()), len(refused))
+	c, refused, past = NewHeardChannels(append(many, "Family", many[0], many[MaxHeardChannels]))
+	if len(c.Names()) != MaxHeardChannels || len(past) != 3 || len(refused) != 1 {
+		t.Fatalf("took %d, past the limit %q, refused %q", len(c.Names()), past, refused)
 	}
 	if key, ok := PublicChannel("Public"); !ok || key != PublicChannelKey {
 		t.Fatal("Public")
@@ -261,6 +278,10 @@ func TestHeardMessageValid(t *testing.T) {
 		"long sender":     {Channel: "#fire", Sender: strings.Repeat("n", 65), Text: "hi"},
 		"long text":       {Channel: "#fire", Sender: "Ann", Text: strings.Repeat("x", 161)},
 		"control in text": {Channel: "#fire", Sender: "Ann", Text: "a\nb"},
+		"override":        {Channel: "#fire", Sender: "Ann", Text: "a\u202eb"},
+		"zero width":      {Channel: "#fire", Sender: "An\u200bn", Text: "hi"},
+		"line separator":  {Channel: "#fire", Sender: "Ann", Text: "a\u2028b"},
+		"odd channel":     {Channel: "#fi\u200bre", Sender: "Ann", Text: "hi"},
 		"bad UTF-8":       {Channel: "#fire", Sender: "A\xff", Text: "hi"},
 	} {
 		if m.Valid() {
@@ -295,7 +316,7 @@ func TestAdvertSender(t *testing.T) {
 
 	bad := map[string][]byte{
 		"too short":        payload[:advertFixed-1],
-		"too long":         AdvertPayload(key, 1, make([]byte, maxAdvertData+1)),
+		"too long":         AdvertPayload(key, 1, make([]byte, maxAdvertData+1)), // signed over 33 bytes; the firmware checks 32
 		"another's key":    append(bytes.Clone(testKey(8).Public().(ed25519.PublicKey)), payload[32:]...),
 		"changed name":     append(bytes.Clone(payload[:len(payload)-1]), 'X'),
 		"changed time":     append(append(bytes.Clone(payload[:32]), 9, 9, 9, 9), payload[36:]...),
@@ -307,6 +328,20 @@ func TestAdvertSender(t *testing.T) {
 			t.Errorf("%s: sender %q", what, p.Sender)
 		}
 	}
+	// The firmware cuts app data to 32 bytes before it checks the signature,
+	// so an advert it takes may have bytes after them. It names its sender too.
+	full := AdvertPayload(key, 1765400000, bytes.Repeat([]byte{'n'}, maxAdvertData))
+	for _, extra := range [][]byte{nil, {0}, []byte("trailing bytes")} {
+		p, ok := ParseHeard(rx(8, -90, FloodPacket(PayloadAdvert, append(bytes.Clone(full), extra...))...))
+		if !ok || p.Sender != pub {
+			t.Errorf("%d bytes after the app data: sender %q", len(extra), p.Sender)
+		}
+	}
+	// Bytes after shorter app data are part of what was signed: not the same advert.
+	if p, _ := ParseHeard(rx(8, -90, FloodPacket(PayloadAdvert, append(bytes.Clone(payload), 'X'))...)); p.Sender != "" {
+		t.Error("an advert with a byte added inside the signed part")
+	}
+
 	// The same bytes in another kind of packet name nobody.
 	if p, _ := ParseHeard(rx(8, -90, FloodPacket(PayloadTextMessage, payload)...)); p.Sender != "" {
 		t.Fatal("a direct message has no sender in its record")

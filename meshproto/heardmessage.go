@@ -18,12 +18,18 @@ import (
 //     clear, to every radio in range;
 //   - a text message on a public channel, for the channels the relay names.
 //
-// A public channel is one whose key anyone has: the firmware's built-in
-// "Public" channel, whose key is published, or a hashtag channel, whose key
-// is derived from its name. The relay names channels and never gives a key,
-// so there is no way to ask for a channel that is not one of the two: a
+// A public channel is one whose key can be had without being given it: the
+// firmware's built-in "Public" channel, whose key is published, or a hashtag
+// channel, whose key is derived from its name, so that anyone who knows or
+// can guess the name reads it. The relay names channels and never gives a
+// key, so there is no way to ask for a channel that is not one of the two: a
 // private channel's key is random, and no name leads to it. Direct messages
 // are never read.
+//
+// A hashtag channel is public by that rule whatever its users take it for: a
+// group that keeps a hashtag name to itself and treats it as private is read
+// by anyone the name reaches, and by a bridge whose relay names it. The relay
+// chooses the names; the bridge shows its host every one it was asked for.
 //
 // Read from MeshCore companion-v1.19.0, not tried on a radio:
 // Mesh::onRecvPacket (PAYLOAD_TYPE_GRP_TXT, PAYLOAD_TYPE_ADVERT),
@@ -51,7 +57,9 @@ type HeardMessage struct {
 	// proves it: a channel message is not signed.
 	Sender string `json:"sender"`
 	Text   string `json:"text"`
-	// SentAt is the message's own timestamp, by its sender's clock.
+	// SentAt is the message's own timestamp, by its sender's clock: whatever
+	// that clock said, or the sender chose. The bridge reports it as it is;
+	// the relay drops a message whose SentAt can't be right.
 	SentAt time.Time `json:"sent_at"`
 }
 
@@ -62,8 +70,15 @@ func PublicChannel(name string) ([ChannelKeySize]byte, bool) {
 		return PublicChannelKey, true
 	}
 	key, err := HashtagChannelKey(name)
-	return key, err == nil && utf8.ValidString(name) && !strings.ContainsFunc(name, unicode.IsControl)
+	return key, err == nil && utf8.ValidString(name) && !strings.ContainsFunc(name, unseen)
 }
+
+// unseen says whether a rune is one a reader can't see for what it is: a
+// control character (Unicode Cc), a format character (Cf: the marks that
+// reverse text's direction, zero-width spaces and joiners) or a line or
+// paragraph separator (Zl, Zp). A channel name with one could pass for
+// another name; a message with one could dress up what shows it.
+func unseen(r rune) bool { return unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp) }
 
 type heardChannel struct {
 	name string
@@ -76,22 +91,23 @@ type heardChannel struct {
 type HeardChannels struct{ list []heardChannel }
 
 // NewHeardChannels makes the set for the names a relay sent. It also returns
-// the names it would not take: not a public channel's, or more than
+// the names it would not take: notPublic, those that aren't a public
+// channel's, and pastLimit, public channels' names after the first
 // MaxHeardChannels.
-func NewHeardChannels(names []string) (HeardChannels, []string) {
-	var c HeardChannels
-	var refused []string
+func NewHeardChannels(names []string) (c HeardChannels, notPublic, pastLimit []string) {
 	for _, name := range names {
 		key, ok := PublicChannel(name)
 		switch {
-		case c.Has(name):
-		case !ok, len(c.list) >= MaxHeardChannels:
-			refused = append(refused, name)
+		case !ok:
+			notPublic = append(notPublic, name)
+		case c.Has(name), slices.Contains(pastLimit, name):
+		case len(c.list) >= MaxHeardChannels:
+			pastLimit = append(pastLimit, name)
 		default:
 			c.list = append(c.list, heardChannel{name: name, key: key, hash: ChannelHash(key)})
 		}
 	}
-	return c, refused
+	return c, notPublic, pastLimit
 }
 
 // Names lists the channels, in the order given.
@@ -147,7 +163,8 @@ func (c HeardChannels) message(payload []byte) *HeardMessage {
 // bits are the text type, then "<sender>: <text>" up to the first NUL (the
 // rest is padding). Only a plain text message (TXT_TYPE_PLAIN) is read. The
 // name and the text must be UTF-8 and within MaxHeardSender and MaxGroupText
-// bytes; control characters are left out of both (printable).
+// bytes; characters a reader can't see for what they are are left out of
+// both (printable).
 func groupText(plain []byte) (sentAt time.Time, sender, text string, ok bool) {
 	if len(plain) < 5 || plain[4]>>2 != 0 {
 		return
@@ -170,24 +187,28 @@ func groupText(plain []byte) (sentAt time.Time, sender, text string, ok bool) {
 
 // Valid says whether m is a message a bridge may report: a public channel's
 // name, and a sender and a text that are UTF-8, within their sizes and free
-// of control characters. For the relay, which takes no bridge's word.
+// of the characters printable takes out. For the relay, which takes no
+// bridge's word. It says nothing of SentAt, which the relay bounds by its
+// own clock.
 func (m *HeardMessage) Valid() bool {
 	_, public := PublicChannel(m.Channel)
 	ok := func(s string, most int) bool {
-		return strings.TrimSpace(s) != "" && len(s) <= most && utf8.ValidString(s) && !strings.ContainsFunc(s, unicode.IsControl)
+		return strings.TrimSpace(s) != "" && len(s) <= most && utf8.ValidString(s) && !strings.ContainsFunc(s, unseen)
 	}
 	return public && ok(m.Sender, MaxHeardSender) && ok(m.Text, MaxGroupText)
 }
 
-// printable is s without its control characters (Unicode Cc: escape, bell
-// and the like). A tab, a newline or a carriage return becomes a space, so
-// the words either side stay apart.
+// printable is s without the characters a reader can't see for what they are
+// (unseen: escape, bell, direction marks, zero-width spaces and the like). A
+// tab, a line break of any kind or a paragraph separator becomes a space, so
+// the words either side stay apart. Taking out a zero-width joiner splits an
+// emoji made of several into its parts.
 func printable(s string) string {
 	return strings.Map(func(r rune) rune {
 		switch {
-		case r == '\t' || r == '\n' || r == '\r':
+		case r == '\t' || r == '\n' || r == '\r' || unicode.In(r, unicode.Zl, unicode.Zp):
 			return ' '
-		case unicode.IsControl(r):
+		case unseen(r):
 			return -1
 		}
 		return r
@@ -203,15 +224,20 @@ const (
 )
 
 // advertSender is the public key an advert announces, in hex: "" unless the
-// payload has an advert's length and its signature is the key's own, which is
-// what the firmware checks before it takes an advert (Mesh::onRecvPacket).
+// payload is long enough for an advert and its signature is the key's own.
+// That is the firmware's own check before it takes an advert
+// (Mesh::onRecvPacket), done the same way: the app data is what follows the
+// signature, cut to maxAdvertData bytes, and the signature must hold over
+// key, timestamp and that. So an advert the firmware takes names its sender
+// here too, bytes after the app data or not, and one it drops names nobody.
 // Without the check, anyone could have a record name a node that sent nothing.
 func advertSender(payload []byte) string {
-	if len(payload) < advertFixed || len(payload) > advertFixed+maxAdvertData {
+	if len(payload) < advertFixed {
 		return ""
 	}
 	key, sig := payload[:ed25519.PublicKeySize], payload[ed25519.PublicKeySize+4:advertFixed]
-	signed := slices.Concat(payload[:ed25519.PublicKeySize+4], payload[advertFixed:])
+	app := payload[advertFixed:min(len(payload), advertFixed+maxAdvertData)]
+	signed := slices.Concat(payload[:ed25519.PublicKeySize+4], app)
 	if !ed25519.Verify(key, signed, sig) {
 		return ""
 	}

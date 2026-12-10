@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -336,6 +337,9 @@ func expectRecords(t *testing.T, s *relaytest.Session, n int) []meshproto.HeardP
 
 func TestPublicChannelMessagesReported(t *testing.T) {
 	asked := []string{"Public", "#fire", "Family", "8b3387e9c5cdea6ac9e5edbaa115cd72"}
+	for i := range meshproto.MaxHeardChannels { // 14 more are taken, 2 are past the limit
+		asked = append(asked, fmt.Sprintf("#extra%d", i))
+	}
 	h := start(t, setup{listen: listenBoth, channels: asked, tune: fastHeard})
 	s := h.session()
 	h.ready(s)
@@ -370,8 +374,9 @@ func TestPublicChannelMessagesReported(t *testing.T) {
 		t.Errorf("advert record %+v", got[6])
 	}
 	st := h.bridge.Status()
-	if !slices.Equal(st.MessageChannels, []string{"Public", "#fire"}) || !slices.Equal(st.RefusedChannels, asked[2:]) || !st.MessagesAllowed {
-		t.Fatalf("status: channels %q, refused %q, allowed %v", st.MessageChannels, st.RefusedChannels, st.MessagesAllowed)
+	if len(st.MessageChannels) != meshproto.MaxHeardChannels || !slices.Equal(st.MessageChannels[:2], []string{"Public", "#fire"}) ||
+		!slices.Equal(st.RefusedChannels, asked[2:4]) || st.RefusedMore != 0 || st.ChannelsPastLimit != 2 || !st.MessagesAllowed {
+		t.Fatalf("status: channels %q, refused %q, past the limit %d, allowed %v", st.MessageChannels, st.RefusedChannels, st.ChannelsPastLimit, st.MessagesAllowed)
 	}
 	// The bridge logs which channels, never what was said on them.
 	if logs := h.logs.String(); strings.Contains(logs, "road is open") || strings.Contains(logs, "Ann") || strings.Contains(logs, "smoke") {

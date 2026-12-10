@@ -622,3 +622,70 @@ func TestHeardMessageFromABridgeNotAsked(t *testing.T) {
 		})
 	}
 }
+
+// What the relay won't hand on of a message, though its bridge sent it: text
+// or a name with characters a reader can't see for what they are, and a
+// timestamp that can't be right. The record stays.
+func TestHeardMessageTheRelayWontVouchFor(t *testing.T) {
+	h := newHarness(t, Config{Listen: []string{ListenHeard}, HeardChannels: []string{"#fire"}})
+	l := &recListener{}
+	h.relay.SetListener(l)
+	b, _ := h.welcomeFor("gw-a", pubkeyA, ListenHeard, "messages")
+
+	now := time.Now()
+	at := func(d time.Duration) string { return now.Add(d).UTC().Format(time.RFC3339) }
+	cases := []struct {
+		what                 string
+		sender, text, sentAt string
+		kept                 bool
+	}{
+		{"a minute ago", "Ann", "hi", at(-time.Minute), true},
+		{"a sender's clock some hours fast", "Ann", "hi", at(23 * time.Hour), true},
+		{"years ago, after 2020", "Ann", "hi", "2021-06-01T00:00:00Z", true},
+		{"other scripts and emoji", "José 火", "café \U0001f525", at(0), true},
+		{"more than a day ahead", "Ann", "hi", at(25 * time.Hour), false},
+		{"far ahead", "Ann", "hi", "2106-02-07T06:28:15Z", false},
+		{"before 2020", "Ann", "hi", "2019-12-31T23:59:59Z", false},
+		{"a clock never set", "Ann", "hi", "1970-01-01T00:00:00Z", false},
+		{"no time", "Ann", "hi", "0001-01-01T00:00:00Z", false},
+		{"text reversed", "Ann", "pay ‮eno", at(0), false},
+		{"zero-width space in the name", "An​n", "hi", at(0), false},
+		{"line separator", "Ann", "one two", at(0), false},
+		{"nothing visible", "Ann", " ", at(0), false},
+	}
+	var packets []any
+	for _, c := range cases {
+		packets = append(packets, map[string]any{"t": now.UnixMilli() - 500, "hash": "0123456789abcdef", "route": 1, "kind": 5,
+			"hops": 0, "snr": 1, "rssi": -90, "channel": channelHash("#fire"),
+			"message": map[string]any{"channel": "#fire", "sender": c.sender, "text": c.text, "sent_at": c.sentAt}})
+	}
+	b.sendJSON(heardJSON(1, pubkeyA, now.UnixMilli(), packets...))
+	b.expectAck(1)
+	eventually(t, 2*time.Second, func() bool { _, n := l.counts(); return n == 1 }, "no heard")
+	got := l.heard[0]
+	require.Len(t, got.Packets, len(cases), "every record is kept")
+	assert.Zero(t, got.Lost)
+	for i, c := range cases {
+		assert.Equal(t, c.kept, got.Packets[i].Message != nil, c.what)
+	}
+}
+
+// Without HeardChannels the relay still takes an advert's sender, which
+// comes with the records, and still counts a sender on any other record lost.
+func TestAdvertSenderNeedsNoChannels(t *testing.T) {
+	h := newHarness(t, Config{Listen: []string{ListenHeard}})
+	l := &recListener{}
+	h.relay.SetListener(l)
+	b, _ := h.welcomeFor("gw-a", pubkeyA, ListenHeard)
+	now := time.Now().UnixMilli()
+	rec := func(kind int) map[string]any {
+		return map[string]any{"t": now - 500, "hash": "0123456789abcdef", "route": 1, "kind": kind, "hops": 0,
+			"snr": 1, "rssi": -90, "sender": strings.Repeat("cd", 32)}
+	}
+	b.sendJSON(heardJSON(1, pubkeyA, now, rec(4), rec(2)))
+	b.expectAck(1)
+	eventually(t, 2*time.Second, func() bool { _, n := l.counts(); return n == 1 }, "no heard")
+	require.Len(t, l.heard[0].Packets, 1)
+	assert.Equal(t, strings.Repeat("cd", 32), l.heard[0].Packets[0].Sender)
+	assert.Equal(t, 1, l.heard[0].Lost)
+}

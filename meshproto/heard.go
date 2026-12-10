@@ -61,7 +61,7 @@ const maxPathBytes = 64
 // HeardPacket is one packet a node's radio received, reduced to what says
 // how it travelled. Of the payload it holds only what is public: the key of
 // the node an advert announces (Sender) and, for the public channels the
-// relay named and the host allows, a channel message's sender name and text
+// relay named and the host allows, a channel message's sender name, text and timestamp
 // (Message). Nothing of any other payload: no private channel's or direct
 // message's text, and for a direct message no source or destination.
 type HeardPacket struct {
@@ -87,7 +87,8 @@ type HeardPacket struct {
 	Channel string `json:"channel,omitempty"`
 	// Sender is, for an advert, the public key of the node it announces (64
 	// hex characters), once the advert's signature has been checked. Empty
-	// for every other packet.
+	// for every other packet. It is the bridge's claim: a record carries
+	// neither the signature nor what it signs, so a relay can't check again.
 	Sender string `json:"sender,omitempty"`
 	// Message is a channel text message read on the bridge's machine: only
 	// for a public channel the relay asked for (welcome.heard_channels), and

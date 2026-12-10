@@ -25,7 +25,7 @@ import (
 //   - heard: a record of each packet the node's radio received, made on the
 //     bridge's machine. Of the payload it has only what is public: the key
 //     an advert announces and, with Config.HeardChannels and the host's
-//     leave, a public channel message's sender name and text.
+//     leave, a public channel message's sender name, text and timestamp.
 //
 // The relay keeps neither. It hands them to the Listener the embedding
 // program set, which decides what they mean.
@@ -63,8 +63,8 @@ type (
 // bridges for, and the ones it leaves out: not a public channel's name, or
 // past MaxHeardChannels.
 func HeardChannelNames(names []string) (asked, refused []string) {
-	c, refused := meshproto.NewHeardChannels(names)
-	return c.Names(), refused
+	c, notPublic, pastLimit := meshproto.NewHeardChannels(names)
+	return c.Names(), append(notPublic, pastLimit...)
 }
 
 // HeardRecord is a HeardPacket with its place in the bridge's message.
@@ -354,8 +354,9 @@ func safely(fn func() error) (err error) {
 
 // heardFrom checks a heard message and moves its times to the relay's clock.
 // channels are the ones the relay asked the session for: a record's message
-// for any other, or one that doesn't hold together, is left out of the
-// record, which is kept.
+// for any other, or one that doesn't hold together (its form, or a SentAt
+// outside minSentAt to a day from now), is left out of the record, which is
+// kept.
 func heardFrom(m heardMsg, now time.Time, st *heardState, channels []string) (Heard, bool) {
 	if m.Now <= 0 || m.From <= 0 || m.From > m.To || m.To > m.Now || m.Lost < 0 ||
 		len(m.Packets) > meshproto.MaxHeardPackets {
@@ -373,7 +374,8 @@ func heardFrom(m heardMsg, now time.Time, st *heardState, channels []string) (He
 			continue
 		}
 		if msg := p.Message; msg != nil && !(p.Kind == meshproto.PayloadGroupText && msg.Valid() &&
-			slices.Contains(channels, msg.Channel) && channelHash(msg.Channel) == p.Channel) {
+			slices.Contains(channels, msg.Channel) && channelHash(msg.Channel) == p.Channel &&
+			!msg.SentAt.Before(minSentAt) && !msg.SentAt.After(now.Add(maxSentAhead))) {
 			p.Message = nil
 		}
 		p.At += skew.Milliseconds()
@@ -381,6 +383,16 @@ func heardFrom(m heardMsg, now time.Time, st *heardState, channels []string) (He
 	}
 	return h, true
 }
+
+// A message's SentAt is its sender's clock, which the relay can't check. It
+// only refuses what can't be right: a time before MeshCore existed (a clock
+// never set reads so) or more than a day ahead of the relay's own. The
+// message is then left out of its record, like any other the relay can't
+// vouch for the form of; a sender with a clock that wrong can't be placed in
+// time anyway.
+var minSentAt = time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+
+const maxSentAhead = 24 * time.Hour
 
 // channelHash is a public channel's 1-byte hash as a record gives it.
 func channelHash(name string) string {

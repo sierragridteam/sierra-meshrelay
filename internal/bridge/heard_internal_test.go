@@ -3,6 +3,7 @@ package bridge
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -289,8 +290,8 @@ func TestSteadyClock(t *testing.T) {
 // doesn't go: not in what is buffered, and not in what is sent again.
 func TestChannelNoLongerAskedIsTakenOut(t *testing.T) {
 	h, _ := newTestBuffer()
-	both, _ := meshproto.NewHeardChannels([]string{"Public", "#fire"})
-	h.setChannels(both, nil)
+	both, _, _ := meshproto.NewHeardChannels([]string{"Public", "#fire"})
+	h.setChannels(both, refusedChannels{})
 	h.setOn(true)
 	h.start("node")
 	fire, _ := meshproto.HashtagChannelKey("#fire")
@@ -306,8 +307,12 @@ func TestChannelNoLongerAskedIsTakenOut(t *testing.T) {
 		t.Fatalf("%+v", m)
 	}
 
-	public, _ := meshproto.NewHeardChannels([]string{"Public"})
-	h.setChannels(public, []string{"Family", string(make([]byte, 100))})
+	public, _, _ := meshproto.NewHeardChannels([]string{"Public"})
+	var many []string
+	for i := range maxRefusedShown + 5 {
+		many = append(many, fmt.Sprintf("Family %d %s", i, make([]byte, 100)))
+	}
+	h.setChannels(public, refusedOf(many, []string{"#x", "#y"}))
 	again, _ := h.next(0)
 	if again.Seq != m.Seq || len(again.Packets) != 4 {
 		t.Fatalf("sent again as %+v", again)
@@ -317,12 +322,13 @@ func TestChannelNoLongerAskedIsTakenOut(t *testing.T) {
 			t.Fatalf("record %d after the change", i)
 		}
 	}
-	if _, refused := h.reading(); len(refused) != 2 || len(refused[1]) > maxRefusedNameSize {
-		t.Fatalf("refused %q", refused)
+	if _, r := h.reading(); len(r.notPublic) != maxRefusedShown || r.more != 5 || r.pastLimit != 2 ||
+		len(r.notPublic[1]) > maxRefusedNameSize || r.count() != maxRefusedShown+7 {
+		t.Fatalf("refused %+v", r)
 	}
 
 	// And with none asked, none is read.
-	h.setChannels(meshproto.HeardChannels{}, nil)
+	h.setChannels(meshproto.HeardChannels{}, refusedChannels{})
 	h.took(m.Seq)
 	p, _ := meshproto.GroupTextPayload(meshproto.PublicChannelKey, 1, "Ann", "hello")
 	h.read(append([]byte{meshproto.PushLogRxData, 0, 0}, meshproto.FloodPacket(meshproto.PayloadGroupText, p)...))
@@ -334,8 +340,8 @@ func TestChannelNoLongerAskedIsTakenOut(t *testing.T) {
 // A message never outgrows the control limit, however long its records' texts.
 func TestHeardMessageSizedByItsMessages(t *testing.T) {
 	h, _ := newTestBuffer()
-	public, _ := meshproto.NewHeardChannels([]string{"Public"})
-	h.setChannels(public, nil)
+	public, _, _ := meshproto.NewHeardChannels([]string{"Public"})
+	h.setChannels(public, refusedChannels{})
 	h.setOn(true)
 	h.start("node")
 	p, err := meshproto.GroupTextPayload(meshproto.PublicChannelKey, 1, "<<<<<<<<", string(bytes.Repeat([]byte("&"), 150)))

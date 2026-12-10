@@ -14,8 +14,9 @@ tcp_port = 5000
 
 [host]
 share_heard = true           # report which packets the radio hears (how they travelled, which node an advert announces) when SIERRA asks
-share_messages = true        # with it, the text and sender name of messages on the public channels SIERRA names
-                             # (Public and hashtag channels); never private channels or direct messages
+share_messages = true        # with it, the text, sender name and timestamp of messages on the public channels SIERRA
+                             # names (Public, and hashtag channels: readable by anyone who knows or can guess the
+                             # name); never private channels or direct messages
 
 [log]
 level = "info"               # debug | info | warn | error

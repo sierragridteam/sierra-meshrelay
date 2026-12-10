@@ -60,9 +60,11 @@ type Host struct {
 	// content, but for what ShareMessages adds. SIERRA uses it to measure
 	// how well messages get through.
 	ShareHeard bool `toml:"share_heard"`
-	// ShareMessages adds, to those reports, the text and sender name of
-	// messages on the public channels SIERRA names (the built-in Public
-	// channel and hashtag channels, which anyone can read). Never a private
+	// ShareMessages adds, to those reports, the text, sender name and
+	// timestamp of messages on the public channels SIERRA names: the built-in
+	// Public channel, which anyone with a radio reads, and hashtag channels,
+	// which anyone who knows or can guess the channel's name reads. SIERRA
+	// chooses the names; meshbridge status lists them. Never a private
 	// channel's messages or a direct message. It does nothing without
 	// ShareHeard.
 	ShareMessages bool `toml:"share_messages"`
@@ -79,6 +81,9 @@ const TokenEnv = "MESHBRIDGE_TOKEN"
 
 // Default returns a config with every default filled in.
 func Default() Config {
+	// Host.ShareMessages is the default for hosts who never set
+	// share_messages: change it here, and nowhere else, to make reporting
+	// public channels' messages something a host turns on.
 	return Config{
 		Relay: DefaultRelay,
 		Node:  Node{Link: LinkAuto, Baud: 115200, TCPPort: 5000},

@@ -19,7 +19,7 @@ import (
 // Heard packets are reduced to records here, on the host's machine
 // (meshproto.HeardChannels.ParseHeard). Of a payload, a record carries only
 // what is public: the key an advert announces and, if the host shares
-// messages, the sender name and text of a message on a public channel the
+// messages, the sender name, text and timestamp of a message on a public channel the
 // relay named. No other payload byte reaches the relay, and none of this is
 // ever logged. Records are kept
 // per stretch of listening, a stretch being one unbroken link to one node, so
@@ -55,9 +55,9 @@ type heardBuffer struct {
 	seq          uint64
 	on           bool // the relay asked for records (sticky across reconnects)
 	// channels are the public channels whose messages are read into records,
-	// and refused the names the relay sent that aren't one (both sticky too).
+	// and refused what the relay asked for besides (both sticky too).
 	channels meshproto.HeardChannels
-	refused  []string
+	refused  refusedChannels
 	node     string // the node whose link is up; "" if none
 	// stretches wait for the relay, oldest first.
 	stretches []*stretch
@@ -165,16 +165,33 @@ const (
 	maxRefusedNameSize = 40
 )
 
+// refusedChannels is what a relay asked for that the bridge doesn't report.
+type refusedChannels struct {
+	// notPublic are names that aren't a public channel's, cut to
+	// maxRefusedNameSize bytes each; more counts those past maxRefusedShown.
+	notPublic []string
+	more      int
+	// pastLimit counts public channels' names after the first
+	// meshproto.MaxHeardChannels.
+	pastLimit int
+}
+
+func refusedOf(notPublic, pastLimit []string) refusedChannels {
+	r := refusedChannels{pastLimit: len(pastLimit), more: max(0, len(notPublic)-maxRefusedShown)}
+	for _, name := range notPublic[:len(notPublic)-r.more] {
+		r.notPublic = append(r.notPublic, strings.ToValidUTF8(name[:min(len(name), maxRefusedNameSize)], ""))
+	}
+	return r
+}
+
+func (r refusedChannels) count() int { return len(r.notPublic) + r.more + r.pastLimit }
+
 // setChannels sets the public channels whose messages are read, and the
 // names the relay sent that were refused. A message already waiting, of a
 // channel no longer among them, is taken out of its record: nothing leaves
 // for a channel that isn't asked for now. It reports whether the channels
 // changed.
-func (h *heardBuffer) setChannels(c meshproto.HeardChannels, refused []string) bool {
-	refused = slices.Clone(refused[:min(len(refused), maxRefusedShown)])
-	for i, name := range refused {
-		refused[i] = strings.ToValidUTF8(name[:min(len(name), maxRefusedNameSize)], "")
-	}
+func (h *heardBuffer) setChannels(c meshproto.HeardChannels, refused refusedChannels) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	changed := !slices.Equal(h.channels.Names(), c.Names())
@@ -313,12 +330,12 @@ func (h *heardBuffer) counts() (on bool, buffered int, sent int64) {
 	return h.on, h.buffered, h.sent
 }
 
-// reading returns the channels whose messages are read, and the names the
-// relay sent that were refused.
-func (h *heardBuffer) reading() (channels, refused []string) {
+// reading returns the channels whose messages are read, and what the relay
+// asked for that was refused.
+func (h *heardBuffer) reading() (channels []string, refused refusedChannels) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.channels.Names(), slices.Clone(h.refused)
+	return h.channels.Names(), h.refused
 }
 
 // steady is the bridge's clock for heard records: the wall clock at start
@@ -351,14 +368,16 @@ func (b *Bridge) agreed(s *session, welcome meshproto.Welcome) {
 	s.pushes = both(meshproto.ListenPushes)
 	s.heard = both(meshproto.ListenHeard)
 	var channels meshproto.HeardChannels
-	var refused []string
+	var refused refusedChannels
 	if s.heard && slices.Contains(offers, meshproto.ListenMessages) {
-		channels, refused = meshproto.NewHeardChannels(welcome.HeardChannels)
+		var notPublic, pastLimit []string
+		channels, notPublic, pastLimit = meshproto.NewHeardChannels(welcome.HeardChannels)
+		refused = refusedOf(notPublic, pastLimit)
 	}
 	changed := b.heard.setChannels(channels, refused)
 	b.heard.setOn(s.heard)
 	if changed { // the names, never what is said on them
-		b.log.Info("public channels whose messages are reported", "channels", strings.Join(channels.Names(), " "), "refused", len(refused))
+		b.log.Info("public channels whose messages are reported", "channels", strings.Join(channels.Names(), " "), "refused", refused.count())
 	}
 }
 

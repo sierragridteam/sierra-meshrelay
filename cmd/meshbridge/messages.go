@@ -9,11 +9,12 @@ import (
 	"github.com/sierragridteam/sierra-meshrelay/internal/admin"
 	"github.com/sierragridteam/sierra-meshrelay/internal/config"
 	"github.com/sierragridteam/sierra-meshrelay/internal/control"
+	"github.com/sierragridteam/sierra-meshrelay/meshproto"
 )
 
-// heardLines is what status says of what this bridge reports to SIERRA about
-// the packets its node hears. It must stay true to the letter: it is how a
-// host knows what leaves their computer, and how to stop it.
+// heardLines is what status says of what this bridge reports to SIERRA, on
+// its own, about the packets its node hears. It must stay true to the letter:
+// it is how a host knows what leaves their computer, and how to stop it.
 func heardLines(d control.StatusDoc) []string {
 	if !d.SharesHeard {
 		return nil
@@ -23,25 +24,46 @@ func heardLines(d control.StatusDoc) []string {
 		fmt.Sprintf("  Heard packets: reported to SIERRA (%d so far): how each packet the radio hears travelled, and which node", d.HeardSent),
 		pad + "an advert announces. Never who a direct message is from or to. To stop: share_heard = false under [host]",
 	}
+	refused := len(d.RefusedChannels) + d.RefusedMore + d.ChannelsPastLimit
 	switch {
 	case len(d.MessageChannels) > 0:
 		lines = append(lines,
-			"  Channel messages: the text and sender name of messages on these public channels are reported too:",
-			pad+strings.Join(d.MessageChannels, ", "),
-			pad+"No other channel's messages and no direct messages are. To stop: share_messages = false under [host]")
-	case d.MessagesAllowed:
-		lines = append(lines, "  Channel messages: none reported (SIERRA asks for none). To make sure none ever is: share_messages = false under [host]")
-	default:
+			"  Channel messages: the text, sender name and timestamp of messages on these public channels are reported too:",
+			pad+quoted(d.MessageChannels),
+			pad+"SIERRA chose these names. A hashtag channel is read by anyone who knows or can guess its name.",
+			pad+"No other channel's messages and no direct messages are reported. To stop: share_messages = false under [host]")
+	case !d.MessagesAllowed:
 		lines = append(lines, "  Channel messages: not reported. No message's text or sender name is.")
+	case refused > 0:
+		lines = append(lines, "  Channel messages: none reported: SIERRA's relay asked only for channels this bridge doesn't report.",
+			pad+"To make sure none ever is: share_messages = false under [host]")
+	default:
+		lines = append(lines, "  Channel messages: none reported (SIERRA asks for none). To make sure none ever is: share_messages = false under [host]")
 	}
-	if n := len(d.RefusedChannels); n > 0 {
-		names := make([]string, n)
-		for i, name := range d.RefusedChannels {
-			names[i] = fmt.Sprintf("%q", name)
+	if n := len(d.RefusedChannels) + d.RefusedMore; n > 0 {
+		names := quoted(d.RefusedChannels)
+		if d.RefusedMore > 0 {
+			names += fmt.Sprintf(" and %d more", d.RefusedMore)
 		}
-		lines = append(lines, pad+"SIERRA's relay also asked for channels this bridge doesn't report, as they aren't public ones: "+strings.Join(names, ", "))
+		lines = append(lines, pad+"Not reported, though SIERRA's relay asked, as these aren't public channels' names: "+names)
 	}
-	return lines
+	if d.ChannelsPastLimit > 0 {
+		lines = append(lines, fmt.Sprintf("%sNot reported, though SIERRA's relay asked: %d more public channel(s), past the limit of %d.",
+			pad, d.ChannelsPastLimit, meshproto.MaxHeardChannels))
+	}
+	return append(lines,
+		pad+"This is what the bridge reports by itself, whether or not the node is in use. While a SIERRA client is using",
+		pad+"the node, that client gets everything the node sends it, as before.")
+}
+
+// quoted lists names in quotes, with every character outside plain ASCII
+// written as an escape: a name made to look like another shows for what it is.
+func quoted(names []string) string {
+	q := make([]string, len(names))
+	for i, name := range names {
+		q[i] = fmt.Sprintf("%+q", name)
+	}
+	return strings.Join(q, ", ")
 }
 
 // errNoBridge says there is no bridge config at the path a command was

@@ -84,6 +84,13 @@ type Config struct {
 	// out (HeardChannelNames says which are taken). Only a name is sent: the
 	// bridge works out the key, and its host can decline (hello.listen has
 	// no ListenMessages then, and no record of theirs carries a message).
+	// The relay chooses these names, and a hashtag channel is public only in
+	// that its name is its key: name one only if its users take it as public.
+	//
+	// HeardChannels governs messages and nothing else. With ListenHeard
+	// alone, a bridge that knows how already puts an advert's sender in its
+	// record (HeardPacket.Sender), and the relay counts a record that
+	// carries a sender without being an advert as lost.
 	HeardChannels []string
 }
 
