@@ -351,7 +351,7 @@ func cmdAdmin(args []string) (err error) {
 		}
 		fmt.Printf("Offering %s. Sent now to: %s\n", u.Version, dashList(offered))
 		fmt.Println("Each bridge verifies the release's signature, waits until nobody is using its node, then")
-		fmt.Println("installs it (bridges installed before v0.7.0 need the installer run once). Watch with: meshbridge admin gateways")
+		fmt.Println("installs it. Watch with: meshbridge admin gateways")
 		return nil
 
 	case "accept-node":
