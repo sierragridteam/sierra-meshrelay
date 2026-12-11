@@ -1,6 +1,7 @@
 package meshproto
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -59,11 +60,13 @@ const MaxHeardPackets = 24
 const maxPathBytes = 64
 
 // HeardPacket is one packet a node's radio received, reduced to what says
-// how it travelled. Of the payload it holds only what is public: the key of
-// the node an advert announces (Sender) and, for the public channels the
-// relay named and the host allows, a channel message's sender name, text and timestamp
-// (Message). Nothing of any other payload: no private channel's or direct
-// message's text, and for a direct message no source or destination.
+// how it travelled. Of the payload it holds only what is public: an advert,
+// which a node sends in the clear to say who it is (Advert, and the key it
+// announces in Sender), and, for the public channels the relay named and the
+// host allows, a channel text message (Message). Both come with what lets
+// whoever gets the record check them against Hash. Nothing of any other
+// payload: no private channel's or direct message's text, and for a direct
+// message no source or destination.
 type HeardPacket struct {
 	// At is when the bridge read it from the node, in Unix milliseconds by
 	// the bridge's clock.
@@ -87,9 +90,14 @@ type HeardPacket struct {
 	Channel string `json:"channel,omitempty"`
 	// Sender is, for an advert, the public key of the node it announces (64
 	// hex characters), once the advert's signature has been checked. Empty
-	// for every other packet. It is the bridge's claim: a record carries
-	// neither the signature nor what it signs, so a relay can't check again.
+	// for every other packet. It is read from Advert, which proves it.
 	Sender string `json:"sender,omitempty"`
+	// Advert is, for such an advert, its whole payload as received: the
+	// node's key, a timestamp, the signature and the app data (the node's
+	// name and, if it gives one, its position), all of which the node sends
+	// in the clear (base64 in JSON). With the record's hash it is the proof
+	// of Sender (VerifyHeardAdvert).
+	Advert []byte `json:"advert,omitempty"`
 	// Message is a channel text message read on the bridge's machine: only
 	// for a public channel the relay asked for (welcome.heard_channels), and
 	// only if the host shares messages. Nil otherwise.
@@ -191,7 +199,9 @@ func parseHeard(frame []byte) (HeardPacket, []byte, bool) {
 		p.Channel = hex.EncodeToString(payload[:1])
 	}
 	if p.Kind == PayloadAdvert {
-		p.Sender = advertSender(payload)
+		if sender, ok := advertSender(payload); ok {
+			p.Sender, p.Advert = hex.EncodeToString(sender[:]), bytes.Clone(payload)
+		}
 	}
 	return p, payload, true
 }

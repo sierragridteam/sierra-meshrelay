@@ -13,7 +13,7 @@ tcp_host = "192.168.1.50"    # optional hint; the bridge rescans the LAN if the 
 tcp_port = 5000
 
 [host]
-share_heard = true           # report which packets the radio hears (how they travelled, which node an advert announces) when SIERRA asks
+share_heard = true           # report which packets the radio hears (how they travelled; nodes' adverts: key, name, position) when SIERRA asks
 share_messages = true        # with it, the text, sender name and timestamp of messages on the public channels SIERRA
                              # names (Public, and hashtag channels: readable by anyone who knows or can guess the
                              # name); never private channels or direct messages

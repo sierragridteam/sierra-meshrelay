@@ -1,9 +1,9 @@
 package meshproto
 
 import (
+	"crypto/aes"
 	"crypto/ed25519"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -14,9 +14,13 @@ import (
 
 // What a heard record may say of a packet's payload, and nothing more:
 //
-//   - an advert's sender: the public key the advert itself announces, in the
-//     clear, to every radio in range;
+//   - an advert: what a node sends in the clear, to every radio in range, to
+//     announce itself (its key, and its name and position as app data);
 //   - a text message on a public channel, for the channels the relay names.
+//
+// Both go in a form that whoever gets the record can check against the
+// record's packet hash (VerifyHeardAdvert, VerifyHeardMessage), so that a
+// record is no bridge's word for what a packet said.
 //
 // A public channel is one whose key can be had without being given it: the
 // firmware's built-in "Public" channel, whose key is published, or a hashtag
@@ -53,8 +57,16 @@ type HeardMessage struct {
 	// Channel is the channel's name as the relay asked for it: "Public" or
 	// a hashtag name.
 	Channel string `json:"channel"`
-	// Sender is the name the message gives for whoever sent it. Nothing
-	// proves it: a channel message is not signed.
+	// Plain is the message as it was on the air, decrypted: a 4-byte
+	// timestamp, a type byte, then "<sender>: <text>" up to, and without,
+	// its first NUL (base64 in JSON). With Channel and the record's hash it
+	// is the proof of the message (VerifyHeardMessage), and the fields below
+	// are read from it: whoever doesn't trust the sender of a record checks
+	// Plain and takes them from there.
+	Plain []byte `json:"plain"`
+	// Sender is the name the message gives for whoever sent it, cleaned of
+	// what a reader can't see. Nothing proves it: a channel message is not
+	// signed, and its author types any name.
 	Sender string `json:"sender"`
 	Text   string `json:"text"`
 	// SentAt is the message's own timestamp, by its sender's clock: whatever
@@ -127,19 +139,22 @@ func (c HeardChannels) Has(name string) bool {
 // ParseHeard is ParseHeard, and reads the message of a channel text packet
 // that is one of these channels'. A packet it can't read as one (another
 // channel's, a wrong MAC, anything but a plain text message, text that isn't
-// UTF-8, a name or text too long) gives the same record ParseHeard does.
+// UTF-8, a name or text too long, a plaintext that doesn't give the packet
+// back) gives the same record ParseHeard does.
 func (c HeardChannels) ParseHeard(frame []byte) (HeardPacket, bool) {
 	p, payload, ok := parseHeard(frame)
 	if ok && p.Kind == PayloadGroupText {
-		p.Message = c.message(payload)
+		p.Message = c.message(payload, p.Hash)
 	}
 	return p, ok
 }
 
 // message reads a channel text packet's payload. Channels can share the
 // 1-byte hash a packet carries, so each one with that hash is tried, and the
-// MAC says which it is.
-func (c HeardChannels) message(payload []byte) *HeardMessage {
+// MAC says which it is. The message is reported only if whoever gets the
+// record can check it as VerifyHeardMessage does, which the bridge finds out
+// by doing just that.
+func (c HeardChannels) message(payload []byte, hash string) *HeardMessage {
 	for _, ch := range c.list {
 		if len(payload) == 0 || ch.hash != payload[0] {
 			continue
@@ -149,13 +164,80 @@ func (c HeardChannels) message(payload []byte) *HeardMessage {
 			continue
 		}
 		// The MAC held, so the packet is this channel's, readable or not.
-		sentAt, sender, text, ok := groupText(plain)
-		if !ok {
-			return nil
+		if m, ok := verifyHeardMessage(ch.name, ch.key, trimGroupPlain(plain), hash); ok {
+			return &m
 		}
-		return &HeardMessage{Channel: ch.name, Sender: sender, Text: text, SentAt: sentAt}
+		return nil
 	}
 	return nil
+}
+
+// groupPlainHeader is a channel text message's timestamp and type byte.
+const groupPlainHeader = 5
+
+// MaxGroupPlain is the most plaintext a channel packet holds: what is left
+// of the firmware's MAX_PACKET_PAYLOAD (184) after the channel hash and the
+// MAC, in whole cipher blocks.
+const MaxGroupPlain = (184 - 1 - groupMACSize) / aes.BlockSize * aes.BlockSize
+
+// trimGroupPlain is a decrypted channel text message up to, and without, the
+// first NUL of its text: the form HeardMessage.Plain has. (The timestamp and
+// type may hold zero bytes of their own.)
+func trimGroupPlain(plain []byte) []byte {
+	if len(plain) > groupPlainHeader {
+		if i := slices.Index(plain[groupPlainHeader:], 0); i >= 0 {
+			return plain[:groupPlainHeader+i]
+		}
+	}
+	return plain
+}
+
+// VerifyHeardMessage checks a heard record's message against the record's
+// packet hash, and reads it. channel is the public channel's name, plain the
+// record's message.plain and hash the record's hash (16 hex characters).
+//
+// It encrypts plain with the channel's key as a node would to send it
+// (zero-padded to whole blocks, AES-128 each block alone, the 2-byte MAC and
+// the channel hash in front) and takes the firmware's hash of the channel
+// text packet with that payload (Packet::calculatePacketHash: SHA-256 over
+// the payload type and the payload, 8 bytes). If that is the record's hash,
+// the packet with that hash says exactly this, and the sender name, text and
+// timestamp returned are read from plain and from nothing else.
+//
+// So nobody can pass a message off under the hash of a packet that said
+// something else. What it can't tell is whether the packet was ever on the
+// air: the channel's key is public, so anyone can make a packet, and its
+// hash, for any text under any name. That takes no more than sending it
+// would have.
+//
+// A sender may pad past the block the text ends in, with zeros, so every
+// length up to the largest packet is tried. Anything but zeros after the
+// text's first NUL can't be given back from plain: such a packet is one the
+// firmware reads but no record reports a message for.
+func VerifyHeardMessage(channel string, plain []byte, hash string) (HeardMessage, bool) {
+	key, ok := PublicChannel(channel)
+	if !ok {
+		return HeardMessage{}, false
+	}
+	return verifyHeardMessage(channel, key, plain, hash)
+}
+
+func verifyHeardMessage(channel string, key [ChannelKeySize]byte, plain []byte, hash string) (HeardMessage, bool) {
+	if len(plain) < groupPlainHeader || len(plain) > MaxGroupPlain || len(trimGroupPlain(plain)) != len(plain) {
+		return HeardMessage{}, false
+	}
+	sentAt, sender, text, ok := groupText(plain)
+	if !ok {
+		return HeardMessage{}, false
+	}
+	for size := (len(plain) + aes.BlockSize - 1) / aes.BlockSize * aes.BlockSize; size <= MaxGroupPlain; size += aes.BlockSize {
+		padded := make([]byte, size)
+		copy(padded, plain)
+		if PacketHash(PayloadGroupText, sealGroup(key, padded)) == hash {
+			return HeardMessage{Channel: channel, Plain: slices.Clone(plain), Sender: sender, Text: text, SentAt: sentAt}, true
+		}
+	}
+	return HeardMessage{}, false
 }
 
 // groupText reads a channel text message's plaintext as the firmware does
@@ -185,19 +267,6 @@ func groupText(plain []byte) (sentAt time.Time, sender, text string, ok bool) {
 	return time.Unix(int64(binary.LittleEndian.Uint32(plain)), 0).UTC(), sender, text, true
 }
 
-// Valid says whether m is a message a bridge may report: a public channel's
-// name, and a sender and a text that are UTF-8, within their sizes and free
-// of the characters printable takes out. For the relay, which takes no
-// bridge's word. It says nothing of SentAt, which the relay bounds by its
-// own clock.
-func (m *HeardMessage) Valid() bool {
-	_, public := PublicChannel(m.Channel)
-	ok := func(s string, most int) bool {
-		return strings.TrimSpace(s) != "" && len(s) <= most && utf8.ValidString(s) && !strings.ContainsFunc(s, unseen)
-	}
-	return public && ok(m.Sender, MaxHeardSender) && ok(m.Text, MaxGroupText)
-}
-
 // printable is s without the characters a reader can't see for what they are
 // (unseen: escape, bell, direction marks, zero-width spaces and the like). A
 // tab, a line break of any kind or a paragraph separator becomes a space, so
@@ -223,7 +292,11 @@ const (
 	maxAdvertData = 32
 )
 
-// advertSender is the public key an advert announces, in hex: "" unless the
+// MaxPacketPayload is the firmware's MAX_PACKET_PAYLOAD: the most a packet's
+// payload, and so HeardPacket.Advert, can be.
+const MaxPacketPayload = 184
+
+// advertSender is the public key an advert announces: false unless the
 // payload is long enough for an advert and its signature is the key's own.
 // That is the firmware's own check before it takes an advert
 // (Mesh::onRecvPacket), done the same way: the app data is what follows the
@@ -231,17 +304,36 @@ const (
 // key, timestamp and that. So an advert the firmware takes names its sender
 // here too, bytes after the app data or not, and one it drops names nobody.
 // Without the check, anyone could have a record name a node that sent nothing.
-func advertSender(payload []byte) string {
-	if len(payload) < advertFixed {
-		return ""
+func advertSender(payload []byte) (sender [ed25519.PublicKeySize]byte, ok bool) {
+	if len(payload) < advertFixed || len(payload) > MaxPacketPayload {
+		return sender, false
 	}
 	key, sig := payload[:ed25519.PublicKeySize], payload[ed25519.PublicKeySize+4:advertFixed]
 	app := payload[advertFixed:min(len(payload), advertFixed+maxAdvertData)]
 	signed := slices.Concat(payload[:ed25519.PublicKeySize+4], app)
 	if !ed25519.Verify(key, signed, sig) {
-		return ""
+		return sender, false
 	}
-	return hex.EncodeToString(key)
+	return [ed25519.PublicKeySize]byte(key), true
+}
+
+// VerifyHeardAdvert checks a heard record's advert against the record's
+// packet hash, and returns the public key of the node it announces. payload
+// is the record's advert, the whole payload of the advert packet, and hash
+// the record's hash (16 hex characters).
+//
+// Two things must hold: the advert's Ed25519 signature is that key's, over
+// the key, the timestamp and the app data as the firmware cuts it (so only
+// the key's holder made this advert), and the firmware's hash of an advert
+// packet with this payload is the record's (so this advert is the packet the
+// record is of). An advert can be replayed by anyone who heard it; it can't
+// be made by anyone but the node.
+func VerifyHeardAdvert(payload []byte, hash string) (sender [ed25519.PublicKeySize]byte, ok bool) {
+	sender, ok = advertSender(payload)
+	if !ok || PacketHash(PayloadAdvert, payload) != hash {
+		return [ed25519.PublicKeySize]byte{}, false
+	}
+	return sender, true
 }
 
 // AdvertPayload is the payload of the advert a node with this key sends

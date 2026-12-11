@@ -89,12 +89,20 @@ func TestLocalHeardMessages(t *testing.T) {
 		nil, nil, nil, nil,
 	}
 	for i, p := range got {
-		if (p.Message == nil) != (want[i] == nil) || p.Message != nil && *p.Message != *want[i] {
+		if m := p.Message; (m == nil) != (want[i] == nil) || m != nil && (m.Channel != want[i].Channel ||
+			m.Sender != want[i].Sender || m.Text != want[i].Text || !m.SentAt.Equal(want[i].SentAt)) {
 			t.Errorf("record %d: wrong message, or one where none may be", i)
 		}
 		if (p.Sender != "") != (i == 5) {
 			t.Errorf("record %d: sender %q", i, p.Sender)
 		}
+	}
+	// The listener can check both for itself, from the record alone.
+	if m, ok := meshproto.VerifyHeardMessage("Public", got[0].Message.Plain, got[0].Hash); !ok || m.Text != "road is open" {
+		t.Error("the message record doesn't prove itself")
+	}
+	if sender, ok := meshproto.VerifyHeardAdvert(got[5].Advert, got[5].Hash); !ok || hex.EncodeToString(sender[:]) != got[5].Sender {
+		t.Error("the advert record doesn't prove itself")
 	}
 	if got[5].Sender != hex.EncodeToString(advertKey.Public().(ed25519.PublicKey)) {
 		t.Errorf("advert sender %q", got[5].Sender)

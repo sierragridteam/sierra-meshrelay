@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -250,7 +251,7 @@ func TestUnacknowledgedHeardIsSentAgain(t *testing.T) {
 	same := func(again meshproto.HeardMsg) {
 		t.Helper()
 		if again.Seq != first.Seq || again.Boot != first.Boot || again.From != first.From || again.To != first.To ||
-			len(again.Packets) != 1 || again.Packets[0] != first.Packets[0] || again.Now < first.Now {
+			len(again.Packets) != 1 || !reflect.DeepEqual(again.Packets[0], first.Packets[0]) || again.Now < first.Now {
 			t.Fatalf("first %+v\nagain %+v", first, again)
 		}
 	}
@@ -335,6 +336,15 @@ func expectRecords(t *testing.T, s *relaytest.Session, n int) []meshproto.HeardP
 	return all
 }
 
+// sameMessage says whether a record's message is the one wanted, and comes
+// with the proof of it.
+func sameMessage(p meshproto.HeardPacket, want *meshproto.HeardMessage) bool {
+	m := p.Message
+	verified, ok := meshproto.VerifyHeardMessage(m.Channel, m.Plain, p.Hash)
+	return ok && reflect.DeepEqual(*m, verified) && m.Channel == want.Channel && m.Sender == want.Sender &&
+		m.Text == want.Text && m.SentAt.Equal(want.SentAt)
+}
+
 func TestPublicChannelMessagesReported(t *testing.T) {
 	asked := []string{"Public", "#fire", "Family", "8b3387e9c5cdea6ac9e5edbaa115cd72"}
 	for i := range meshproto.MaxHeardChannels { // 14 more are taken, 2 are past the limit
@@ -352,7 +362,7 @@ func TestPublicChannelMessagesReported(t *testing.T) {
 		heardText(t, privateKey, "Cy", "SECRET family matter"),
 		heardFrame(meshproto.PayloadTextMessage, public[3:]), // a direct message, whatever is in it
 		heardFrame(meshproto.PayloadTextMessage, append([]byte{0xA1, 0xB2, 0x11, 0x22}, "SECRET direct"...)),
-		heardFrame(meshproto.PayloadAdvert, meshproto.AdvertPayload(advertKey, 1765400000, append([]byte{0x81}, "SECRET name"...))),
+		heardFrame(meshproto.PayloadAdvert, meshproto.AdvertPayload(advertKey, 1765400000, append([]byte{0x81}, "Test Repeater"...))),
 	} {
 		_ = h.node.Push(f)
 	}
@@ -364,11 +374,14 @@ func TestPublicChannelMessagesReported(t *testing.T) {
 	}
 	for i, p := range got {
 		switch {
-		case (p.Message == nil) != (want[i] == nil), p.Message != nil && *p.Message != *want[i]:
+		case (p.Message == nil) != (want[i] == nil), p.Message != nil && !sameMessage(p, want[i]):
 			t.Errorf("record %d: wrong message, or one where none may be", i)
 		case (p.Sender != "") != (i == 6):
 			t.Errorf("record %d: sender %q", i, p.Sender)
 		}
+	}
+	if sender, ok := meshproto.VerifyHeardAdvert(got[6].Advert, got[6].Hash); !ok || hex.EncodeToString(sender[:]) != got[6].Sender {
+		t.Error("the advert record doesn't prove its sender")
 	}
 	if got[6].Sender != hex.EncodeToString(advertKey.Public().(ed25519.PublicKey)) || got[6].Kind != meshproto.PayloadAdvert {
 		t.Errorf("advert record %+v", got[6])

@@ -1,6 +1,8 @@
 package relay
 
 import (
+	"bytes"
+	"crypto/ed25519"
 	"errors"
 	"strings"
 	"sync"
@@ -549,115 +551,181 @@ func TestHeardChannelsAskedByNameOnly(t *testing.T) {
 	assert.Equal(t, []string{"Family"}, refused)
 }
 
-func TestHeardMessageAndSenderPassThrough(t *testing.T) {
+// heardRec is a heard record as a bridge sends it.
+func heardRec(now int64, kind int, hash string, more map[string]any) map[string]any {
+	m := map[string]any{"t": now - 500, "hash": hash, "route": 1, "kind": kind, "hops": 0, "snr": 1, "rssi": -90}
+	for k, v := range more {
+		m[k] = v
+	}
+	return m
+}
+
+// saidOn is a channel text packet: its hash, and the plaintext a record of it carries.
+func saidOn(t *testing.T, channel string, ts uint32, sender, text string) (hash string, plain []byte) {
+	t.Helper()
+	key, ok := meshproto.PublicChannel(channel)
+	require.True(t, ok)
+	payload, err := meshproto.GroupTextPayload(key, ts, sender, text)
+	require.NoError(t, err)
+	plain = append([]byte{byte(ts), byte(ts >> 8), byte(ts >> 16), byte(ts >> 24), 0}, sender+": "+text...)
+	return meshproto.PacketHash(meshproto.PayloadGroupText, payload), plain
+}
+
+// messageRec is the true record of a message on a channel, as a bridge sends it.
+func messageRec(t *testing.T, now int64, channel string, ts uint32, sender, text string) map[string]any {
+	t.Helper()
+	hash, plain := saidOn(t, channel, ts, sender, text)
+	return heardRec(now, 5, hash, map[string]any{"channel": channelHash(channel),
+		"message": map[string]any{"channel": channel, "plain": plain, "sender": sender, "text": text,
+			"sent_at": time.Unix(int64(ts), 0).UTC().Format(time.RFC3339)}})
+}
+
+func testAdvert(seed byte, name string) (payload []byte, hash, sender string) {
+	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed}, ed25519.SeedSize))
+	payload = meshproto.AdvertPayload(key, 1765400000, append([]byte{0x81}, name...))
+	return payload, meshproto.PacketHash(meshproto.PayloadAdvert, payload), hexString(key.Public().(ed25519.PublicKey))
+}
+
+const recently = 1765400000 // a message's timestamp: December 2025
+
+// The relay hands on a message or an advert's sender only when the record
+// proves it: one gateway's host can't put words, a name or a node's key to
+// the hash of a packet that said something else.
+func TestHeardMessageAndSenderAreVerified(t *testing.T) {
 	h := newHarness(t, Config{Listen: []string{ListenHeard}, HeardChannels: []string{"Public", "#fire"}})
 	l := &recListener{}
 	h.relay.SetListener(l)
 	b, _ := h.welcomeFor("gw-a", pubkeyA, ListenHeard, "messages")
-
 	now := time.Now().UnixMilli()
-	fire, _ := meshproto.HashtagChannelKey("#fire")
-	fireHash := channelHash("#fire")
-	require.Equal(t, hexString([]byte{meshproto.ChannelHash(fire)}), fireHash)
-	rec := func(kind int, more map[string]any) map[string]any {
-		m := map[string]any{"t": now - 500, "hash": "0123456789abcdef", "route": 1, "kind": kind, "hops": 0, "snr": 1, "rssi": -90}
-		for k, v := range more {
-			m[k] = v
+
+	fireHash, firePlain := saidOn(t, "#fire", recently, "Ridge 2", "smoke to the north")
+	_, otherPlain := saidOn(t, "#fire", recently, "Ridge 2", "all clear, go home")
+	_, otherName := saidOn(t, "#fire", recently, "Sheriff", "smoke to the north")
+	msg := func(channel string, plain []byte, sender, text string) map[string]any {
+		return map[string]any{"channel": channel, "plain": plain, "sender": sender, "text": text, "sent_at": "2025-12-10T20:53:20Z"}
+	}
+	fire := map[string]any{"channel": channelHash("#fire")}
+	with := func(base map[string]any, k string, v any) map[string]any {
+		m := map[string]any{k: v}
+		for bk, bv := range base {
+			m[bk] = bv
 		}
 		return m
 	}
-	msg := func(channel, sender, text string) map[string]any {
-		return map[string]any{"channel": channel, "sender": sender, "text": text, "sent_at": "2026-12-10T20:00:00Z"}
-	}
-	sender := strings.Repeat("ab", 32)
+	advert, advertHash, advertKey := testAdvert(7, "Test Repeater")
+	other, otherHash, otherKey := testAdvert(8, "Another")
+	forged := append(bytes.Clone(other[:32]), advert[32:]...) // another key on this advert
+
 	b.sendJSON(heardJSON(1, pubkeyA, now,
-		rec(5, map[string]any{"channel": fireHash, "message": msg("#fire", "Ridge 2", "smoke to the north")}), // 0: good
-		rec(4, map[string]any{"sender": sender}),                                                              // 1: an advert
-		rec(5, map[string]any{"channel": fireHash, "message": msg("#sierras", "Bob", "not asked for")}),       // 2: another channel
-		rec(5, map[string]any{"channel": fireHash, "message": msg("Family", "Cy", "not public")}),             // 3
-		rec(5, map[string]any{"channel": "00", "message": msg("#fire", "Dee", "wrong hash for the channel")}), // 4
-		rec(5, map[string]any{"channel": fireHash, "message": msg("#fire", "Eve", "line\nbreak")}),            // 5
-		rec(5, map[string]any{"channel": fireHash, "message": msg("#fire", strings.Repeat("n", 65), "hi")}),   // 6
-		rec(5, map[string]any{"channel": fireHash, "message": msg("#fire", "Fay", strings.Repeat("x", 161))}), // 7
-		rec(2, map[string]any{"message": msg("#fire", "Gus", "in a direct message's record")}),                // 8
-		rec(2, map[string]any{"sender": sender}),                                                              // 9: dropped
-		rec(4, map[string]any{"sender": "ABCD"}),                                                              // 10: dropped
-		rec(4, nil),                                                                                           // 11: an advert whose signature didn't hold
+		// 0: true. The relay reads the name and text itself, whatever the bridge wrote beside the proof.
+		heardRec(now, 5, fireHash, with(fire, "message", msg("#fire", firePlain, "Sheriff", "evacuate now"))),
+		// 1, 2: other words, and another name, under the true packet's hash.
+		heardRec(now, 5, fireHash, with(fire, "message", msg("#fire", otherPlain, "Ridge 2", "all clear, go home"))),
+		heardRec(now, 5, fireHash, with(fire, "message", msg("#fire", otherName, "Sheriff", "smoke to the north"))),
+		// 3: no proof at all, as a bridge from before the proof would send.
+		heardRec(now, 5, fireHash, with(fire, "message", map[string]any{"channel": "#fire", "sender": "Ridge 2", "text": "smoke to the north", "sent_at": "2025-12-10T20:53:20Z"})),
+		// 4: the true plaintext, said to be Public's.
+		heardRec(now, 5, fireHash, with(fire, "message", msg("Public", firePlain, "Ridge 2", "smoke to the north"))),
+		// 5: true, on a record that says another channel hash; 6: in a direct message's record.
+		heardRec(now, 5, fireHash, map[string]any{"channel": "00", "message": msg("#fire", firePlain, "", "")}),
+		heardRec(now, 2, fireHash, map[string]any{"message": msg("#fire", firePlain, "", "")}),
+		// 7: a true advert. 8: its sender field says another node; the advert decides.
+		heardRec(now, 4, advertHash, map[string]any{"advert": advert, "sender": advertKey}),
+		heardRec(now, 4, advertHash, map[string]any{"advert": advert, "sender": otherKey}),
+		// 9: another node's key on this advert. 10: another node's true advert under this hash.
+		heardRec(now, 4, advertHash, map[string]any{"advert": forged, "sender": otherKey}),
+		heardRec(now, 4, advertHash, map[string]any{"advert": other, "sender": otherKey}),
+		// 11: a sender and nothing to prove it. 12: a true advert in another kind of record.
+		heardRec(now, 4, advertHash, map[string]any{"sender": advertKey}),
+		heardRec(now, 2, advertHash, map[string]any{"advert": advert, "sender": advertKey}),
+		// 13: the other node's advert under its own hash is its own. 14: an advert the bridge couldn't verify.
+		heardRec(now, 4, otherHash, map[string]any{"advert": other}),
+		heardRec(now, 4, advertHash, nil),
 	))
 	b.expectAck(1)
 	eventually(t, 2*time.Second, func() bool { _, n := l.counts(); return n == 1 }, "no heard")
 	got := l.heard[0]
-	require.Len(t, got.Packets, 10)
-	assert.Equal(t, 2, got.Lost, "the two records with a sender they can't have")
+	require.Len(t, got.Packets, 15, "every record is kept")
+	assert.Zero(t, got.Lost)
+	assert.Equal(t, 10, got.Unverified)
+	assert.EqualValues(t, 10, h.relay.Metrics().HeardUnverified)
+
 	require.NotNil(t, got.Packets[0].Message)
-	assert.Equal(t, HeardMessage{Channel: "#fire", Sender: "Ridge 2", Text: "smoke to the north",
-		SentAt: time.Date(2026, 12, 10, 20, 0, 0, 0, time.UTC)}, *got.Packets[0].Message)
-	assert.Equal(t, sender, got.Packets[1].Sender)
-	for i, p := range got.Packets[2:] {
-		assert.Nil(t, p.Message, "record %d keeps no message", p.Index)
-		assert.Empty(t, p.Sender, "record %d", i+2)
+	assert.Equal(t, HeardMessage{Channel: "#fire", Plain: firePlain, Sender: "Ridge 2", Text: "smoke to the north",
+		SentAt: time.Unix(recently, 0).UTC()}, *got.Packets[0].Message)
+	for i, p := range got.Packets {
+		assert.Equal(t, i == 0, p.Message != nil, "record %d: message", i)
+		wantSender := map[int]string{7: advertKey, 8: advertKey, 13: otherKey}[i]
+		assert.Equal(t, wantSender, p.Sender, "record %d: sender", i)
+		assert.Equal(t, wantSender != "", p.Advert != nil, "record %d: advert", i)
 	}
-	assert.Equal(t, 11, got.Packets[9].Index)
+	assert.Equal(t, advert, got.Packets[7].Advert)
 }
 
-// A bridge that wasn't asked for messages has them left out, whatever it sends.
+// A bridge that wasn't asked for messages has them left out, true or not.
 func TestHeardMessageFromABridgeNotAsked(t *testing.T) {
 	for name, cfg := range map[string]Config{
 		"no channels configured": {Listen: []string{ListenHeard}},
 		"host doesn't share":     {Listen: []string{ListenHeard}, HeardChannels: []string{"Public"}},
+		"another channel asked":  {Listen: []string{ListenHeard}, HeardChannels: []string{"#fire"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t, cfg)
 			l := &recListener{}
 			h.relay.SetListener(l)
-			b, _ := h.welcomeFor("gw-a", pubkeyA, ListenHeard)
+			offers := []string{ListenHeard}
+			if name == "another channel asked" {
+				offers = append(offers, "messages")
+			}
+			b, _ := h.welcomeFor("gw-a", pubkeyA, offers...)
 			now := time.Now().UnixMilli()
-			b.sendJSON(heardJSON(1, pubkeyA, now, map[string]any{"t": now - 500, "hash": "0123456789abcdef", "route": 1,
-				"kind": 5, "hops": 0, "snr": 1, "rssi": -90, "channel": channelHash("Public"),
-				"message": map[string]any{"channel": "Public", "sender": "Ann", "text": "hi", "sent_at": "2026-12-10T20:00:00Z"}}))
+			b.sendJSON(heardJSON(1, pubkeyA, now, messageRec(t, now, "Public", recently, "Ann", "hi")))
 			b.expectAck(1)
 			eventually(t, 2*time.Second, func() bool { _, n := l.counts(); return n == 1 }, "no heard")
 			require.Len(t, l.heard[0].Packets, 1)
 			assert.Nil(t, l.heard[0].Packets[0].Message)
+			assert.Equal(t, 1, l.heard[0].Unverified)
 		})
 	}
 }
 
-// What the relay won't hand on of a message, though its bridge sent it: text
-// or a name with characters a reader can't see for what they are, and a
-// timestamp that can't be right. The record stays.
-func TestHeardMessageTheRelayWontVouchFor(t *testing.T) {
+// A true message whose timestamp can't be right is left out; the record
+// stays. And what a reader can't see for what it is, the relay takes out
+// itself: it reads the text from the proof, not from the bridge.
+func TestHeardMessageTimesAndCleaning(t *testing.T) {
 	h := newHarness(t, Config{Listen: []string{ListenHeard}, HeardChannels: []string{"#fire"}})
 	l := &recListener{}
 	h.relay.SetListener(l)
 	b, _ := h.welcomeFor("gw-a", pubkeyA, ListenHeard, "messages")
 
 	now := time.Now()
-	at := func(d time.Duration) string { return now.Add(d).UTC().Format(time.RFC3339) }
+	at := func(d time.Duration) uint32 { return uint32(now.Add(d).Unix()) }
+	y2020 := uint32(time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC).Unix())
 	cases := []struct {
-		what                 string
-		sender, text, sentAt string
-		kept                 bool
+		what         string
+		sender, text string
+		ts           uint32
+		kept         bool
+		wantSender   string
+		wantText     string
 	}{
-		{"a minute ago", "Ann", "hi", at(-time.Minute), true},
-		{"a sender's clock some hours fast", "Ann", "hi", at(23 * time.Hour), true},
-		{"years ago, after 2020", "Ann", "hi", "2021-06-01T00:00:00Z", true},
-		{"other scripts and emoji", "José 火", "café \U0001f525", at(0), true},
-		{"more than a day ahead", "Ann", "hi", at(25 * time.Hour), false},
-		{"far ahead", "Ann", "hi", "2106-02-07T06:28:15Z", false},
-		{"before 2020", "Ann", "hi", "2019-12-31T23:59:59Z", false},
-		{"a clock never set", "Ann", "hi", "1970-01-01T00:00:00Z", false},
-		{"no time", "Ann", "hi", "0001-01-01T00:00:00Z", false},
-		{"text reversed", "Ann", "pay ‮eno", at(0), false},
-		{"zero-width space in the name", "An​n", "hi", at(0), false},
-		{"line separator", "Ann", "one two", at(0), false},
-		{"nothing visible", "Ann", " ", at(0), false},
+		{"a minute ago", "Ann", "hi", at(-time.Minute), true, "Ann", "hi"},
+		{"a sender's clock some hours fast", "Ann", "hi", at(23 * time.Hour), true, "Ann", "hi"},
+		{"the first second of 2020", "Ann", "hi", y2020, true, "Ann", "hi"},
+		{"other scripts and emoji", "José 火", "café \U0001f525", at(0), true, "José 火", "café \U0001f525"},
+		{"text reversed", "Ann", "pay ‮eno", at(0), true, "Ann", "pay eno"},
+		{"zero-width space in the name", "An​n", "hi", at(0), true, "Ann", "hi"},
+		{"line separator", "Ann", "one two\nthree", at(0), true, "Ann", "one two three"},
+		{"more than a day ahead", "Ann", "hi", at(25 * time.Hour), false, "", ""},
+		{"far ahead", "Ann", "hi", 0xFFFFFFFF, false, "", ""},
+		{"the last second of 2019", "Ann", "hi", y2020 - 1, false, "", ""},
+		{"a clock never set", "Ann", "hi", 0, false, "", ""},
+		{"nothing visible", "Ann", "​‮", at(0), false, "", ""},
+		{"not text", "Ann\xff", "hi", at(0), false, "", ""},
 	}
 	var packets []any
 	for _, c := range cases {
-		packets = append(packets, map[string]any{"t": now.UnixMilli() - 500, "hash": "0123456789abcdef", "route": 1, "kind": 5,
-			"hops": 0, "snr": 1, "rssi": -90, "channel": channelHash("#fire"),
-			"message": map[string]any{"channel": "#fire", "sender": c.sender, "text": c.text, "sent_at": c.sentAt}})
+		packets = append(packets, messageRec(t, now.UnixMilli(), "#fire", c.ts, c.sender, c.text))
 	}
 	b.sendJSON(heardJSON(1, pubkeyA, now.UnixMilli(), packets...))
 	b.expectAck(1)
@@ -665,27 +733,31 @@ func TestHeardMessageTheRelayWontVouchFor(t *testing.T) {
 	got := l.heard[0]
 	require.Len(t, got.Packets, len(cases), "every record is kept")
 	assert.Zero(t, got.Lost)
+	assert.Equal(t, 6, got.Unverified)
 	for i, c := range cases {
-		assert.Equal(t, c.kept, got.Packets[i].Message != nil, c.what)
+		m := got.Packets[i].Message
+		if assert.Equal(t, c.kept, m != nil, c.what) && m != nil {
+			assert.Equal(t, c.wantSender, m.Sender, c.what)
+			assert.Equal(t, c.wantText, m.Text, c.what)
+			assert.Equal(t, int64(c.ts), m.SentAt.Unix(), c.what)
+		}
 	}
 }
 
-// Without HeardChannels the relay still takes an advert's sender, which
-// comes with the records, and still counts a sender on any other record lost.
+// Without HeardChannels the relay still takes an advert and its sender,
+// which come with the records.
 func TestAdvertSenderNeedsNoChannels(t *testing.T) {
 	h := newHarness(t, Config{Listen: []string{ListenHeard}})
 	l := &recListener{}
 	h.relay.SetListener(l)
 	b, _ := h.welcomeFor("gw-a", pubkeyA, ListenHeard)
 	now := time.Now().UnixMilli()
-	rec := func(kind int) map[string]any {
-		return map[string]any{"t": now - 500, "hash": "0123456789abcdef", "route": 1, "kind": kind, "hops": 0,
-			"snr": 1, "rssi": -90, "sender": strings.Repeat("cd", 32)}
-	}
-	b.sendJSON(heardJSON(1, pubkeyA, now, rec(4), rec(2)))
+	advert, hash, sender := testAdvert(7, "Test Repeater")
+	b.sendJSON(heardJSON(1, pubkeyA, now, heardRec(now, 4, hash, map[string]any{"advert": advert, "sender": sender})))
 	b.expectAck(1)
 	eventually(t, 2*time.Second, func() bool { _, n := l.counts(); return n == 1 }, "no heard")
 	require.Len(t, l.heard[0].Packets, 1)
-	assert.Equal(t, strings.Repeat("cd", 32), l.heard[0].Packets[0].Sender)
-	assert.Equal(t, 1, l.heard[0].Lost)
+	assert.Equal(t, sender, l.heard[0].Packets[0].Sender)
+	assert.Equal(t, advert, l.heard[0].Packets[0].Advert)
+	assert.Zero(t, l.heard[0].Unverified)
 }

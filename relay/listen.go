@@ -23,8 +23,9 @@ import (
 //     waiting for arrives (a repeater's telemetry push). They are forwarded
 //     as frames; the relay also copies the ones seen during a lease.
 //   - heard: a record of each packet the node's radio received, made on the
-//     bridge's machine. Of the payload it has only what is public: the key
-//     an advert announces and, with Config.HeardChannels and the host's
+//     bridge's machine. Of the payload it has only what is public:
+//     an advert, which a node sends in the clear, and, with
+//     Config.HeardChannels and the host's
 //     leave, a public channel message's sender name, text and timestamp.
 //
 // The relay keeps neither. It hands them to the Listener the embedding
@@ -52,9 +53,10 @@ type (
 	// HeardPacket is one packet a node's radio received.
 	HeardPacket = meshproto.HeardPacket
 	// HeardMessage is a text message heard on a public channel
-	// (HeardPacket.Message). Its text and sender name are what a stranger
-	// typed: the relay never logs them, and whoever shows them must treat
-	// them as untrusted.
+	// (HeardPacket.Message). The relay has checked it against the record's
+	// hash, so it is what that packet said. Its text and sender name are
+	// still what a stranger typed: the relay never logs them, and whoever
+	// shows them must treat them as untrusted.
 	HeardMessage = meshproto.HeardMessage
 	heardMsg     = meshproto.HeardMsg
 )
@@ -111,8 +113,13 @@ type Heard struct {
 	Skew     time.Duration
 	// Lost counts packets received in the stretch that aren't in Packets:
 	// the bridge had no room to keep them, or the relay couldn't use them.
-	Lost    int
-	Packets []HeardRecord
+	Lost int
+	// Unverified counts records in Packets that came with a message, an
+	// advert or a sender the relay left out: it didn't check against the
+	// record's hash, was for a channel the relay didn't ask for, or carried
+	// a timestamp that can't be right.
+	Unverified int
+	Packets    []HeardRecord
 }
 
 // Listener hears what nodes send on their own. Both methods are called on
@@ -338,6 +345,7 @@ func (r *Relay) bridgeHeard(s *bridgeSession, data []byte) {
 		return
 	}
 	r.m.heardPackets.Add(int64(len(h.Packets)))
+	r.m.heardUnverified.Add(int64(h.Unverified))
 	ack(m.Seq)
 }
 
@@ -353,10 +361,9 @@ func safely(fn func() error) (err error) {
 }
 
 // heardFrom checks a heard message and moves its times to the relay's clock.
-// channels are the ones the relay asked the session for: a record's message
-// for any other, or one that doesn't hold together (its form, or a SentAt
-// outside minSentAt to a day from now), is left out of the record, which is
-// kept.
+// channels are the ones the relay asked the session for. What a record says
+// of its payload is checked (verifyHeard) and left out if it fails; the
+// record is kept.
 func heardFrom(m heardMsg, now time.Time, st *heardState, channels []string) (Heard, bool) {
 	if m.Now <= 0 || m.From <= 0 || m.From > m.To || m.To > m.Now || m.Lost < 0 ||
 		len(m.Packets) > meshproto.MaxHeardPackets {
@@ -373,15 +380,49 @@ func heardFrom(m heardMsg, now time.Time, st *heardState, channels []string) (He
 			h.Lost++ // received, but not usable
 			continue
 		}
-		if msg := p.Message; msg != nil && !(p.Kind == meshproto.PayloadGroupText && msg.Valid() &&
-			slices.Contains(channels, msg.Channel) && channelHash(msg.Channel) == p.Channel &&
-			!msg.SentAt.Before(minSentAt) && !msg.SentAt.After(now.Add(maxSentAhead))) {
-			p.Message = nil
+		if !verifyHeard(&p, now, channels) {
+			h.Unverified++
 		}
 		p.At += skew.Milliseconds()
 		h.Packets = append(h.Packets, HeardRecord{HeardPacket: p, Index: i})
 	}
 	return h, true
+}
+
+// verifyHeard checks what a record says of its packet's payload against the
+// record's hash, and leaves out what doesn't check: the relay hands on no
+// message and no advert sender on a bridge's word. It reports whether
+// everything the record came with stayed.
+//
+// A message stays if it is of a channel text packet, for a channel the relay
+// asked the session for, its plaintext gives the record's hash back
+// (meshproto.VerifyHeardMessage) and its timestamp could be right. Its sender
+// name, text and timestamp are then the relay's own reading of the
+// plaintext, whatever the bridge sent in those fields. An advert stays if it
+// is of an advert packet, signed by the key it announces, and hashes to the
+// record's (meshproto.VerifyHeardAdvert); Sender is then read from it. A
+// sender with no advert to prove it goes.
+func verifyHeard(p *HeardPacket, now time.Time, channels []string) bool {
+	all := true
+	if msg := p.Message; msg != nil {
+		p.Message = nil
+		m, ok := meshproto.VerifyHeardMessage(msg.Channel, msg.Plain, p.Hash)
+		if ok && p.Kind == meshproto.PayloadGroupText && slices.Contains(channels, msg.Channel) &&
+			channelHash(msg.Channel) == p.Channel && !m.SentAt.Before(minSentAt) && !m.SentAt.After(now.Add(maxSentAhead)) {
+			p.Message = &m
+		} else {
+			all = false
+		}
+	}
+	if p.Advert != nil || p.Sender != "" {
+		sender, ok := meshproto.VerifyHeardAdvert(p.Advert, p.Hash)
+		if ok && p.Kind == meshproto.PayloadAdvert {
+			p.Sender = hex.EncodeToString(sender[:])
+		} else {
+			p.Advert, p.Sender, all = nil, "", false
+		}
+	}
+	return all
 }
 
 // A message's SentAt is its sender's clock, which the relay can't check. It
@@ -416,8 +457,6 @@ func validHeard(p HeardPacket) bool {
 	case channel != (p.Channel != ""), channel && !isHex(p.Channel, 1):
 		return false
 	case p.SNR < -40 || p.SNR > 40, p.RSSI < -200 || p.RSSI > 50:
-		return false
-	case p.Sender != "" && (p.Kind != meshproto.PayloadAdvert || !isHex(p.Sender, 32)):
 		return false
 	}
 	return true

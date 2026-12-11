@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -31,7 +32,7 @@ func TestParseHeardChannelFlood(t *testing.T) {
 	}
 	want := HeardPacket{Hash: hashOf(5, nil, payload), Route: RouteFlood, Kind: PayloadGroupText,
 		Hops: 2, HashSize: 1, Path: "aabb", SNR: -4.5, RSSI: -97, Channel: "a1"}
-	if p != want {
+	if !reflect.DeepEqual(p, want) {
 		t.Fatalf("got %+v\nwant %+v", p, want)
 	}
 	// Nothing of the payload is in the record, as bytes or as hex.

@@ -160,7 +160,7 @@ tcp_port = 5000
 
 [host]
 keep_awake = true
-share_heard = true           # report which packets the radio hears, and which node an advert announces, when SIERRA asks
+share_heard = true           # report which packets the radio hears, and the adverts nodes send to announce themselves, when SIERRA asks
 share_messages = true        # include the text, sender name and timestamp of messages on the public channels SIERRA names (Public, hashtag channels); never private channels or direct messages
 
 [log]

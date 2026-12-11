@@ -18,7 +18,7 @@ import (
 //
 // Heard packets are reduced to records here, on the host's machine
 // (meshproto.HeardChannels.ParseHeard). Of a payload, a record carries only
-// what is public: the key an advert announces and, if the host shares
+// what is public: an advert, which a node sends in the clear, and, if the host shares
 // messages, the sender name, text and timestamp of a message on a public channel the
 // relay named. No other payload byte reaches the relay, and none of this is
 // ever logged. Records are kept

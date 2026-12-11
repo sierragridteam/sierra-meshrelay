@@ -3,10 +3,12 @@ package meshproto
 import (
 	"bytes"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -45,12 +47,26 @@ func plainText(ts uint32, typ byte, msg string) []byte {
 	return p
 }
 
+// said is the plaintext a message record carries: no padding.
+func said(ts uint32, sender, text string) []byte {
+	return append(binary.LittleEndian.AppendUint32(nil, ts), "\x00"+sender+": "+text...)
+}
+
+// is fails unless m is this message, proof included.
+func is(t *testing.T, m *HeardMessage, channel string, ts uint32, sender, text string) {
+	t.Helper()
+	want := HeardMessage{Channel: channel, Plain: said(ts, sender, text), Sender: sender, Text: text, SentAt: time.Unix(int64(ts), 0).UTC()}
+	if m == nil || !reflect.DeepEqual(*m, want) {
+		t.Fatalf("not the %s message expected", channel)
+	}
+}
+
 // sameAsUnread fails unless the record is the one ParseHeard gives: no message.
 func sameAsUnread(t *testing.T, c HeardChannels, frame []byte, what string) {
 	t.Helper()
 	got, ok := c.ParseHeard(frame)
 	want, ok2 := ParseHeard(frame)
-	if !ok || !ok2 || got != want || got.Message != nil {
+	if !ok || !ok2 || !reflect.DeepEqual(got, want) || got.Message != nil {
 		t.Errorf("%s: a message was read, or the record changed", what)
 	}
 }
@@ -75,17 +91,23 @@ func TestPublicChannelVector(t *testing.T) {
 	if !ok || p.Message == nil {
 		t.Fatal("the vector was not read")
 	}
-	want := HeardMessage{Channel: "Public", Sender: publicVectorFrom, Text: publicVectorText,
-		SentAt: time.Unix(publicVectorTime, 0).UTC()}
-	if *p.Message != want || p.Hash != publicVectorHash || p.Channel != "11" || p.Sender != "" {
+	is(t, p.Message, "Public", publicVectorTime, publicVectorFrom, publicVectorText)
+	if p.Hash != publicVectorHash || p.Channel != "11" || p.Sender != "" || p.Advert != nil {
 		t.Fatal("the vector was read wrongly")
 	}
+	// Whoever gets the record can check it with nothing but the record.
+	plain := said(publicVectorTime, publicVectorFrom, publicVectorText)
+	m, ok := VerifyHeardMessage("Public", plain, publicVectorHash)
+	if !ok {
+		t.Fatal("the vector doesn't verify")
+	}
+	is(t, &m, "Public", publicVectorTime, publicVectorFrom, publicVectorText)
 	// And the encoder builds the same bytes.
 	if built := mustPayload(t, PublicChannelKey, publicVectorTime, publicVectorFrom, publicVectorText); !bytes.Equal(built, payload) {
 		t.Fatal("GroupTextPayload disagrees with the vector")
 	}
 	b, _ := json.Marshal(p.Message)
-	if string(b) != `{"channel":"Public","sender":"Test Node","text":"synthetic test vector, not a real message","sent_at":"2025-12-10T20:53:20Z"}` {
+	if string(b) != `{"channel":"Public","plain":"wN05aQBUZXN0IE5vZGU6IHN5bnRoZXRpYyB0ZXN0IHZlY3Rvciwgbm90IGEgcmVhbCBtZXNzYWdl","sender":"Test Node","text":"synthetic test vector, not a real message","sent_at":"2025-12-10T20:53:20Z"}` {
 		t.Fatalf("wire form changed: %s", b)
 	}
 }
@@ -94,9 +116,7 @@ func TestHashtagChannelMessage(t *testing.T) {
 	key, _ := HashtagChannelKey("#fire")
 	frame := heardGroup(mustPayload(t, key, 1765400100, "Ridge 2", "smoke seen to the north"))
 	p, _ := channels(t, "Public", "#fire").ParseHeard(frame)
-	if p.Message == nil || *p.Message != (HeardMessage{"#fire", "Ridge 2", "smoke seen to the north", time.Unix(1765400100, 0).UTC()}) {
-		t.Fatal("not read")
-	}
+	is(t, p.Message, "#fire", 1765400100, "Ridge 2", "smoke seen to the north")
 	// Nobody asked for the channel: the record is what it always was.
 	sameAsUnread(t, channels(t, "Public", "#sierras"), frame, "unrequested channel")
 	sameAsUnread(t, HeardChannels{}, frame, "no channels")
@@ -120,7 +140,7 @@ func TestPrivateAndDirectStayUnread(t *testing.T) {
 	for _, kind := range []int{PayloadTextMessage, PayloadGroupData, PayloadTrace, 0, 1, 3, 7, 8} {
 		frame := rx(8, -90, FloodPacket(kind, public)...)
 		got, ok := c.ParseHeard(frame)
-		if want, _ := ParseHeard(frame); !ok || got != want || got.Message != nil || got.Sender != "" {
+		if want, _ := ParseHeard(frame); !ok || !reflect.DeepEqual(got, want) || got.Message != nil || got.Sender != "" {
 			t.Errorf("kind %d: read", kind)
 		}
 	}
@@ -215,18 +235,19 @@ func TestOnlyPlainTextIsRead(t *testing.T) {
 		t.Error("a text of the largest size not read")
 	}
 	// Control characters are left out; what follows the NUL is padding.
-	m := read(plainText(9, 0, "A\x07nn: line one\r\nline\ttwo \x1b[31mred\u0085 café\x00after"))
-	if m == nil || m.Sender != "Ann" || m.Text != "line one  line two [31mred café" {
+	m := read(plainText(9, 0, "A\x07nn: line one\r\nline\ttwo \x1b[31mred\u0085 caf\u00e9\x00"))
+	if m == nil || m.Sender != "Ann" || m.Text != "line one  line two [31mred caf\u00e9" {
 		t.Error("control characters not left out")
 	}
-	if m != nil && !m.Valid() {
-		t.Error("what is read must be valid")
+	// The proof is the bytes as they were on the air, not the cleaned text.
+	if m != nil && !bytes.Equal(m.Plain, []byte("\x09\x00\x00\x00\x00A\x07nn: line one\r\nline\ttwo \x1b[31mred\u0085 caf\u00e9")) {
+		t.Error("plain is not the message as sent")
 	}
 	// So are the characters that hide or rearrange what a reader sees: a
 	// right-to-left override, a zero-width space, a byte order mark, a soft
 	// hyphen. A line or paragraph separator becomes a space.
 	m = read(plainText(9, 0, "An\u200bn\u202e: pay \u202eeno\u202c to\u2028bob\u2029now\ufeff \u00adok \U0001f525"))
-	if m == nil || m.Sender != "Ann" || m.Text != "pay eno to bob now ok \U0001f525" || !m.Valid() {
+	if m == nil || m.Sender != "Ann" || m.Text != "pay eno to bob now ok \U0001f525" {
 		t.Error("format characters and separators not left out")
 	}
 	if read(plainText(9, 0, "\u202e\u200b: hi")) != nil || read(plainText(9, 0, "Ann: \u200b\u2028")) != nil {
@@ -266,30 +287,6 @@ func TestNewHeardChannels(t *testing.T) {
 	}
 }
 
-func TestHeardMessageValid(t *testing.T) {
-	ok := HeardMessage{Channel: "#fire", Sender: "Ann", Text: "hi"}
-	if !ok.Valid() {
-		t.Fatal("a good message")
-	}
-	for what, m := range map[string]HeardMessage{
-		"private name":    {Channel: "Family", Sender: "Ann", Text: "hi"},
-		"no sender":       {Channel: "#fire", Text: "hi"},
-		"no text":         {Channel: "#fire", Sender: "Ann"},
-		"long sender":     {Channel: "#fire", Sender: strings.Repeat("n", 65), Text: "hi"},
-		"long text":       {Channel: "#fire", Sender: "Ann", Text: strings.Repeat("x", 161)},
-		"control in text": {Channel: "#fire", Sender: "Ann", Text: "a\nb"},
-		"override":        {Channel: "#fire", Sender: "Ann", Text: "a\u202eb"},
-		"zero width":      {Channel: "#fire", Sender: "An\u200bn", Text: "hi"},
-		"line separator":  {Channel: "#fire", Sender: "Ann", Text: "a\u2028b"},
-		"odd channel":     {Channel: "#fi\u200bre", Sender: "Ann", Text: "hi"},
-		"bad UTF-8":       {Channel: "#fire", Sender: "A\xff", Text: "hi"},
-	} {
-		if m.Valid() {
-			t.Errorf("%s: valid", what)
-		}
-	}
-}
-
 func testKey(seed byte) ed25519.PrivateKey {
 	return ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed}, ed25519.SeedSize))
 }
@@ -305,9 +302,9 @@ func TestAdvertSender(t *testing.T) {
 		if !ok || p.Sender != pub || p.Kind != PayloadAdvert || p.Message != nil || p.Channel != "" {
 			t.Fatalf("%+v", p)
 		}
-		// Nothing else of the advert: not its name, not its timestamp.
-		if b, _ := json.Marshal(p); strings.Contains(string(b), "Repeater") || strings.Contains(string(b), hex.EncodeToString([]byte("Repeater"))) {
-			t.Fatalf("advert data in the record: %s", b)
+		// The advert goes whole, as the proof of its sender.
+		if !bytes.Equal(p.Advert, payload) {
+			t.Fatal("the record doesn't carry the advert as received")
 		}
 	}
 	if p, _ := ParseHeard(rx(8, -90, FloodPacket(PayloadAdvert, AdvertPayload(key, 1, nil))...)); p.Sender != pub {
@@ -356,7 +353,7 @@ func TestHeardRecordWireForm(t *testing.T) {
 	p.At = 1765400101250
 	b, _ := json.Marshal(p)
 	want := `{"t":1765400101250,"hash":"` + p.Hash + `","route":1,"kind":5,"hops":2,"hash_size":1,"path":"aabb","snr":-4.5,"rssi":-97,` +
-		`"channel":"` + p.Channel + `","message":{"channel":"#fire","sender":"Ridge 2","text":"smoke seen to the north","sent_at":"2025-12-10T20:55:00Z"}}`
+		`"channel":"` + p.Channel + `","message":{"channel":"#fire","plain":"JN45aQBSaWRnZSAyOiBzbW9rZSBzZWVuIHRvIHRoZSBub3J0aA==","sender":"Ridge 2","text":"smoke seen to the north","sent_at":"2025-12-10T20:55:00Z"}}`
 	if string(b) != want {
 		t.Fatalf("got  %s\nwant %s", b, want)
 	}
@@ -367,7 +364,10 @@ func TestHeardRecordWireForm(t *testing.T) {
 	a.At = 1765400101250
 	b, _ = json.Marshal(a)
 	want = `{"t":1765400101250,"hash":"` + a.Hash + `","route":1,"kind":4,"hops":0,"snr":5,"rssi":-60,"sender":"` +
-		hex.EncodeToString(key2.Public().(ed25519.PublicKey)) + `"}`
+		hex.EncodeToString(key2.Public().(ed25519.PublicKey)) + `","advert":"` + base64.StdEncoding.EncodeToString(a.Advert) + `"}`
+	if _, ok := VerifyHeardAdvert(a.Advert, a.Hash); !ok || len(a.Advert) != 102 {
+		t.Fatal("the advert record doesn't prove itself")
+	}
 	if string(b) != want {
 		t.Fatalf("got  %s\nwant %s", b, want)
 	}
@@ -379,8 +379,11 @@ func TestHeardRecordWireForm(t *testing.T) {
 func TestHeardFit(t *testing.T) {
 	big := HeardPacket{At: 1765400000000, Hash: "0123456789abcdef", Route: 3, Kind: PayloadGroupText,
 		Hops: 63, HashSize: 1, Path: strings.Repeat("ab", 63), SNR: -12.25, RSSI: -120, Scoped: true, Channel: "a1",
-		Message: &HeardMessage{Channel: "#" + strings.Repeat("c", 30), Sender: strings.Repeat("<", MaxHeardSender),
-			Text: strings.Repeat("&", MaxGroupText), SentAt: time.Unix(1765400000, 0).UTC()}}
+		Message: &HeardMessage{Channel: "#" + strings.Repeat("c", 30), Plain: bytes.Repeat([]byte{0xFF}, MaxGroupPlain),
+			Sender: strings.Repeat("<", MaxHeardSender), Text: strings.Repeat("&", MaxGroupText), SentAt: time.Unix(1765400000, 0).UTC()}}
+	advert := HeardPacket{At: 1765400000000, Hash: "0123456789abcdef", Route: 3, Kind: PayloadAdvert,
+		Hops: 63, HashSize: 1, Path: strings.Repeat("ab", 63), SNR: -12.25, RSSI: -120, Scoped: true,
+		Sender: strings.Repeat("ab", 32), Advert: bytes.Repeat([]byte{0xFF}, MaxPacketPayload)}
 	plain := big
 	plain.Message = nil
 	var all, plains []HeardPacket
@@ -403,9 +406,196 @@ func TestHeardFit(t *testing.T) {
 	if b, _ := json.Marshal(m); len(b) > MaxControlBytes {
 		t.Fatalf("a message of %d records is %d bytes", n, len(b))
 	}
+	// Adverts carry their payload, so a message of nothing else holds fewer than 24.
+	var adverts []HeardPacket
+	for range 100 {
+		adverts = append(adverts, advert)
+	}
+	n = HeardFit(adverts)
+	m.Packets = adverts[:n]
+	if b, _ := json.Marshal(m); n < 8 || n >= MaxHeardPackets || len(b) > MaxControlBytes {
+		t.Fatalf("%d advert records in a message of %d bytes", n, len(b))
+	}
 	// Mixed: the count stops where the bytes run out.
 	mixed := append(append([]HeardPacket{}, plains[:10]...), all[:10]...)
 	if got := HeardFit(mixed); got <= 10 || got >= 20 {
 		t.Fatalf("mixed: %d", got)
+	}
+}
+
+// A record's message is proved by the record: the plaintext gives the
+// packet's hash back, and nothing else does.
+func TestVerifyHeardMessage(t *testing.T) {
+	fire, _ := HashtagChannelKey("#fire")
+	payload := mustPayload(t, fire, 1765400100, "Ridge 2", "smoke seen to the north")
+	hash := PacketHash(PayloadGroupText, payload)
+	plain := said(1765400100, "Ridge 2", "smoke seen to the north")
+	m, ok := VerifyHeardMessage("#fire", plain, hash)
+	if !ok {
+		t.Fatal("a true message doesn't verify")
+	}
+	is(t, &m, "#fire", 1765400100, "Ridge 2", "smoke seen to the north")
+
+	// Other words, or another name, under the hash of a real packet.
+	for what, forged := range map[string][]byte{
+		"another text":      said(1765400100, "Ridge 2", "all clear, go home"),
+		"another sender":    said(1765400100, "Ridge 3", "smoke seen to the north"),
+		"another time":      said(1765400101, "Ridge 2", "smoke seen to the north"),
+		"a longer text":     said(1765400100, "Ridge 2", "smoke seen to the north of here"),
+		"a shorter text":    said(1765400100, "Ridge 2", "smoke seen to the nort"),
+		"with its NUL":      append(bytes.Clone(plain), 0),
+		"with more padding": append(bytes.Clone(plain), make([]byte, 20)...),
+		"header only":       plain[:5],
+		"too short":         plain[:4],
+		"nothing":           nil,
+		"too long":          said(1, "A", strings.Repeat("x", MaxGroupPlain)),
+	} {
+		if _, ok := VerifyHeardMessage("#fire", forged, hash); ok {
+			t.Errorf("%s: verified", what)
+		}
+	}
+	for i := range plain { // any single byte
+		bad := bytes.Clone(plain)
+		bad[i] ^= 0x01
+		if _, ok := VerifyHeardMessage("#fire", bad, hash); ok {
+			t.Errorf("byte %d changed: verified", i)
+		}
+	}
+	// The right words under another hash, or as another channel's.
+	other := PacketHash(PayloadGroupText, mustPayload(t, fire, 1765400100, "Ridge 2", "smoke seen to the south"))
+	flipped := []byte(hash)
+	flipped[0] ^= 0x01 // another hex digit
+	for what, try := range map[string][2]string{
+		"another packet's hash": {"#fire", other},
+		"one digit off":         {"#fire", string(flipped)},
+		"no hash":               {"#fire", ""},
+		"another channel":       {"#sierras", hash},
+		"Public":                {"Public", hash},
+		"not a public name":     {"Family", hash},
+		"a group data packet":   {"#fire", PacketHash(PayloadGroupData, payload)},
+	} {
+		if _, ok := VerifyHeardMessage(try[0], plain, try[1]); ok {
+			t.Errorf("%s: verified", what)
+		}
+	}
+}
+
+// What the bridge can't prove it doesn't report: a packet whose plaintext
+// has anything but zeros after the text's first NUL can't be given back from
+// the text alone. The firmware never sends one (it pads with zeros).
+func TestOnlyWhatCanBeProvedIsReported(t *testing.T) {
+	c := channels(t, "Public")
+	seal := func(plain []byte) (frame []byte, hash string) {
+		payload := sealGroup(PublicChannelKey, plain)
+		return heardGroup(payload), PacketHash(PayloadGroupText, payload)
+	}
+	// Zeros after the text, to the end of its block: what the firmware sends.
+	frame, hash := seal(plainText(7, 0, "Ann: hi"))
+	p, _ := c.ParseHeard(frame)
+	is(t, p.Message, "Public", 7, "Ann", "hi")
+	if _, ok := VerifyHeardMessage("Public", p.Message.Plain, hash); !ok || p.Hash != hash {
+		t.Fatal("the record doesn't prove its message")
+	}
+
+	// A sender that pads further, with zeros: one block more, and to the largest packet.
+	for _, blocks := range []int{2, 3, MaxGroupPlain / 16} {
+		padded := make([]byte, blocks*16)
+		copy(padded, said(7, "Ann", "hi"))
+		frame, hash := seal(padded)
+		p, _ := c.ParseHeard(frame)
+		is(t, p.Message, "Public", 7, "Ann", "hi")
+		if _, ok := VerifyHeardMessage("Public", p.Message.Plain, hash); !ok {
+			t.Fatalf("%d blocks: the record doesn't prove its message", blocks)
+		}
+	}
+	// A text that fills its block has no NUL and no padding at all.
+	full := said(7, "Ann", strings.Repeat("x", 32-5-5))
+	if len(full)%16 != 0 {
+		t.Fatal("the test's text doesn't fill its block")
+	}
+	frame, hash = seal(full)
+	if p, _ := c.ParseHeard(frame); p.Message == nil || !bytes.Equal(p.Message.Plain, full) {
+		t.Fatal("a text that fills its block not read")
+	} else if _, ok := VerifyHeardMessage("Public", full, hash); !ok {
+		t.Fatal("a text that fills its block not proved")
+	}
+	// A timestamp with zero bytes in it is not where the text ends.
+	frame, hash = seal(plainText(0x00010000, 0, "Ann: hi"))
+	if p, _ := c.ParseHeard(frame); p.Message == nil || !p.Message.SentAt.Equal(time.Unix(0x00010000, 0)) || len(p.Message.Plain) != 12 {
+		t.Fatal("a timestamp with zero bytes cut the message short")
+	} else if _, ok := VerifyHeardMessage("Public", p.Message.Plain, hash); !ok {
+		t.Fatal("not proved")
+	}
+
+	// Anything but zeros after the NUL: a record with no message.
+	for what, plain := range map[string][]byte{
+		"text after the NUL":   plainText(7, 0, "Ann: hi\x00and more"),
+		"one byte at the end":  append(plainText(7, 0, "Ann: hi")[:15], 1),
+		"a second block of it": append(plainText(7, 0, "Ann: hi"), bytes.Repeat([]byte{0xAA}, 16)...),
+	} {
+		frame, hash := seal(plain)
+		sameAsUnread(t, c, frame, what)
+		if _, ok := VerifyHeardMessage("Public", said(7, "Ann", "hi"), hash); ok {
+			t.Errorf("%s: the text alone proves a packet that held more", what)
+		}
+	}
+}
+
+// An advert's record is proved by the advert: signed by the key it names,
+// and the packet the hash is of.
+func TestVerifyHeardAdvert(t *testing.T) {
+	key := testKey(7)
+	pub := [32]byte(key.Public().(ed25519.PublicKey))
+	payload := AdvertPayload(key, 1765400000, append([]byte{0x81}, "Test Repeater"...))
+	p, ok := ParseHeard(rx(8, -90, FloodPacket(PayloadAdvert, payload)...))
+	if !ok || !bytes.Equal(p.Advert, payload) || p.Sender != hex.EncodeToString(pub[:]) {
+		t.Fatal("the record doesn't carry the advert")
+	}
+	if sender, ok := VerifyHeardAdvert(p.Advert, p.Hash); !ok || sender != pub {
+		t.Fatal("a true advert doesn't verify")
+	}
+	// With bytes after the app data, the whole payload is what the hash is of.
+	long := append(AdvertPayload(key, 1765400000, bytes.Repeat([]byte{'n'}, maxAdvertData)), "more"...)
+	p2, _ := ParseHeard(rx(8, -90, FloodPacket(PayloadAdvert, long)...))
+	if sender, ok := VerifyHeardAdvert(p2.Advert, p2.Hash); !ok || sender != pub || !bytes.Equal(p2.Advert, long) {
+		t.Fatal("an advert with bytes after its app data doesn't verify")
+	}
+	if _, ok := VerifyHeardAdvert(long[:len(long)-4], p2.Hash); ok {
+		t.Fatal("the signed part alone is not the packet")
+	}
+
+	// Another node's key in place of the true one: the signature isn't its.
+	forgedKey := append(bytes.Clone(testKey(8).Public().(ed25519.PublicKey)), payload[32:]...)
+	if _, ok := VerifyHeardAdvert(forgedKey, p.Hash); ok {
+		t.Fatal("a forged key verified against the true hash")
+	}
+	if _, ok := VerifyHeardAdvert(forgedKey, PacketHash(PayloadAdvert, forgedKey)); ok {
+		t.Fatal("a forged key verified against its own hash")
+	}
+	// A true advert of another node, under this packet's hash.
+	another := AdvertPayload(testKey(8), 1765400000, []byte{0x81, 'X'})
+	if _, ok := VerifyHeardAdvert(another, p.Hash); ok {
+		t.Fatal("another node's advert verified under this hash")
+	}
+	if sender, ok := VerifyHeardAdvert(another, PacketHash(PayloadAdvert, another)); !ok || sender == pub {
+		t.Fatal("another node's advert under its own hash is its own")
+	}
+	for i := range payload { // any single byte
+		bad := bytes.Clone(payload)
+		bad[i] ^= 0x01
+		if _, ok := VerifyHeardAdvert(bad, p.Hash); ok {
+			t.Errorf("byte %d changed: verified", i)
+		}
+		if _, ok := VerifyHeardAdvert(bad, PacketHash(PayloadAdvert, bad)); ok {
+			t.Errorf("byte %d changed, hash to match: verified", i)
+		}
+	}
+	for what, pl := range map[string][]byte{"nothing": nil, "too short": payload[:99], "too long": make([]byte, MaxPacketPayload+1)} {
+		if _, ok := VerifyHeardAdvert(pl, PacketHash(PayloadAdvert, pl)); ok {
+			t.Errorf("%s: verified", what)
+		}
+	}
+	if _, ok := VerifyHeardAdvert(payload, PacketHash(PayloadTextMessage, payload)); ok {
+		t.Error("the hash of another kind of packet verified")
 	}
 }

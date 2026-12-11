@@ -88,9 +88,10 @@ type Config struct {
 	// that its name is its key: name one only if its users take it as public.
 	//
 	// HeardChannels governs messages and nothing else. With ListenHeard
-	// alone, a bridge that knows how already puts an advert's sender in its
-	// record (HeardPacket.Sender), and the relay counts a record that
-	// carries a sender without being an advert as lost.
+	// alone, a bridge that knows how already puts an advert and its sender
+	// in the advert's record (HeardPacket.Advert, Sender). The relay checks
+	// both kinds against the record's hash and leaves out what fails, the
+	// record staying (Heard.Unverified, heard_unverified_total).
 	HeardChannels []string
 }
 
@@ -310,10 +311,13 @@ type metrics struct {
 	framesRefused  atomic.Int64 // nodepolicy: either direction
 	pushes         atomic.Int64 // binary responses handed to the listener
 	heardPackets   atomic.Int64 // heard records handed to the listener
-	authFailures   atomic.Int64
-	bridgeSessions atomic.Int64 // total accepted
-	leases         atomic.Int64 // total granted
-	clientConns    atomic.Int64 // currently open client sockets
+	// heardUnverified counts records handed on without the message, advert
+	// or sender they came with: it didn't check (verifyHeard).
+	heardUnverified atomic.Int64
+	authFailures    atomic.Int64
+	bridgeSessions  atomic.Int64 // total accepted
+	leases          atomic.Int64 // total granted
+	clientConns     atomic.Int64 // currently open client sockets
 }
 
 // New builds a relay over an open store (the SQLite *Store from OpenStore, or
@@ -863,8 +867,11 @@ type MetricsSnapshot struct {
 	FramesRefused  int64 `json:"frames_refused_total"`
 	Pushes         int64 `json:"pushes_total"`
 	HeardPackets   int64 `json:"heard_packets_total"`
-	AuthFailures   int64 `json:"auth_failures_total"`
-	AuthLockedIPs  int   `json:"auth_locked_ips"`
+	// HeardUnverified counts heard records whose message or advert sender
+	// the relay left out because it didn't check against the record's hash.
+	HeardUnverified int64 `json:"heard_unverified_total"`
+	AuthFailures    int64 `json:"auth_failures_total"`
+	AuthLockedIPs   int   `json:"auth_locked_ips"`
 }
 
 // Metrics snapshots the counters.
@@ -873,7 +880,7 @@ func (r *Relay) Metrics() MetricsSnapshot {
 		BridgeSessions: r.m.bridgeSessions.Load(), LeasesTotal: r.m.leases.Load(),
 		ClientConns: r.m.clientConns.Load(), FramesToNode: r.m.framesToNode.Load(),
 		FramesFromNode: r.m.framesFromNode.Load(), FramesDropped: r.m.framesDropped.Load(),
-		Pushes: r.m.pushes.Load(), HeardPackets: r.m.heardPackets.Load(),
+		Pushes: r.m.pushes.Load(), HeardPackets: r.m.heardPackets.Load(), HeardUnverified: r.m.heardUnverified.Load(),
 		FramesRefused: r.m.framesRefused.Load(), AuthFailures: r.m.authFailures.Load(), AuthLockedIPs: r.lockout.locked(r.now()),
 	}
 	r.mu.Lock()
