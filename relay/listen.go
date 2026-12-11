@@ -23,7 +23,10 @@ import (
 //     waiting for arrives (a repeater's telemetry push). They are forwarded
 //     as frames; the relay also copies the ones seen during a lease.
 //   - heard: a record of each packet the node's radio received, made on the
-//     bridge's machine with no payload in it.
+//     bridge's machine. Of the payload it has only what is public:
+//     an advert, which a node sends in the clear, and, with
+//     Config.HeardChannels and the host's
+//     leave, a public channel message's sender name, text and timestamp.
 //
 // The relay keeps neither. It hands them to the Listener the embedding
 // program set, which decides what they mean.
@@ -32,13 +35,39 @@ import (
 const (
 	ListenHeard  = meshproto.ListenHeard
 	ListenPushes = meshproto.ListenPushes
+	// listenMessages is what a bridge whose host shares public channels'
+	// messages adds to hello.listen. It is answered with
+	// welcome.heard_channels, not in welcome.listen.
+	listenMessages = meshproto.ListenMessages
+)
+
+// What Config.HeardChannels may name.
+const (
+	// PublicChannelName is the firmware's built-in public channel.
+	PublicChannelName = meshproto.PublicChannelName
+	// MaxHeardChannels is the most channels that may be named.
+	MaxHeardChannels = meshproto.MaxHeardChannels
 )
 
 type (
 	// HeardPacket is one packet a node's radio received.
 	HeardPacket = meshproto.HeardPacket
-	heardMsg    = meshproto.HeardMsg
+	// HeardMessage is a text message heard on a public channel
+	// (HeardPacket.Message). The relay has checked it against the record's
+	// hash, so it is what that packet said. Its text and sender name are
+	// still what a stranger typed: the relay never logs them, and whoever
+	// shows them must treat them as untrusted.
+	HeardMessage = meshproto.HeardMessage
+	heardMsg     = meshproto.HeardMsg
 )
+
+// HeardChannelNames returns the names of Config.HeardChannels the relay asks
+// bridges for, and the ones it leaves out: not a public channel's name, or
+// past MaxHeardChannels.
+func HeardChannelNames(names []string) (asked, refused []string) {
+	c, notPublic, pastLimit := meshproto.NewHeardChannels(names)
+	return c.Names(), append(notPublic, pastLimit...)
+}
 
 // HeardRecord is a HeardPacket with its place in the bridge's message.
 type HeardRecord struct {
@@ -84,8 +113,17 @@ type Heard struct {
 	Skew     time.Duration
 	// Lost counts packets received in the stretch that aren't in Packets:
 	// the bridge had no room to keep them, or the relay couldn't use them.
-	Lost    int
-	Packets []HeardRecord
+	Lost int
+	// The relay left out the message, or the advert and sender, that this
+	// many records in Packets came with. Unverified: it didn't check against
+	// the record's hash (or was on the wrong kind of record). Unasked: a
+	// message that checked, of a channel the relay didn't ask the session
+	// for. WrongClock: a message that checked, whose own timestamp is before
+	// 2020 or more than a day ahead of the relay's clock. A sender whose
+	// clock is wrong is common enough on a mesh; for now such a message is
+	// left out all the same, and counted apart so that it shows.
+	Unverified, Unasked, WrongClock int
+	Packets                         []HeardRecord
 }
 
 // Listener hears what nodes send on their own. Both methods are called on
@@ -116,6 +154,9 @@ func (r *Relay) listenFor(s *bridgeSession, h *helloMsg) []string {
 		}
 	}
 	s.heard, s.pushes = slices.Contains(out, ListenHeard), slices.Contains(out, ListenPushes)
+	if s.heard && slices.Contains(h.Listen, listenMessages) {
+		s.channels = r.heardChannels
+	}
 	return out
 }
 
@@ -274,7 +315,7 @@ func (r *Relay) bridgeHeard(s *bridgeSession, data []byte) {
 	if !okNode || pinned == "" || node != pinned {
 		// Heard by a node that isn't this gateway's: nobody's.
 		why = "not the gateway's node"
-	} else if hh, ok := heardFrom(m, now, st); ok {
+	} else if hh, ok := heardFrom(m, now, st, s.channels); ok {
 		h = hh
 	} else {
 		why = "times don't hold together"
@@ -308,6 +349,9 @@ func (r *Relay) bridgeHeard(s *bridgeSession, data []byte) {
 		return
 	}
 	r.m.heardPackets.Add(int64(len(h.Packets)))
+	r.m.heardUnverified.Add(int64(h.Unverified))
+	r.m.heardUnasked.Add(int64(h.Unasked))
+	r.m.heardWrongClock.Add(int64(h.WrongClock))
 	ack(m.Seq)
 }
 
@@ -323,7 +367,10 @@ func safely(fn func() error) (err error) {
 }
 
 // heardFrom checks a heard message and moves its times to the relay's clock.
-func heardFrom(m heardMsg, now time.Time, st *heardState) (Heard, bool) {
+// channels are the ones the relay asked the session for. What a record says
+// of its payload is checked (verifyHeard) and left out if it fails; the
+// record is kept.
+func heardFrom(m heardMsg, now time.Time, st *heardState, channels []string) (Heard, bool) {
 	if m.Now <= 0 || m.From <= 0 || m.From > m.To || m.To > m.Now || m.Lost < 0 ||
 		len(m.Packets) > meshproto.MaxHeardPackets {
 		return Heard{}, false
@@ -339,10 +386,84 @@ func heardFrom(m heardMsg, now time.Time, st *heardState) (Heard, bool) {
 			h.Lost++ // received, but not usable
 			continue
 		}
+		switch verifyHeard(&p, now, channels) {
+		case leftUnverified:
+			h.Unverified++
+		case leftUnasked:
+			h.Unasked++
+		case leftWrongClock:
+			h.WrongClock++
+		}
 		p.At += skew.Milliseconds()
 		h.Packets = append(h.Packets, HeardRecord{HeardPacket: p, Index: i})
 	}
 	return h, true
+}
+
+// verifyHeard checks what a record says of its packet's payload against the
+// record's hash, and leaves out what doesn't check: the relay hands on no
+// message and no advert sender on a bridge's word. It reports why it left
+// something out, if it did.
+//
+// A message stays if it is of a channel text packet, for a channel the relay
+// asked the session for, its plaintext gives the record's hash back
+// (meshproto.VerifyHeardMessage) and its timestamp could be right. Its sender
+// name, text and timestamp are then the relay's own reading of the
+// plaintext, whatever the bridge sent in those fields. An advert stays if it
+// is of an advert packet, signed by the key it announces, and hashes to the
+// record's (meshproto.VerifyHeardAdvert); Sender is then read from it. A
+// sender with no advert to prove it goes.
+func verifyHeard(p *HeardPacket, now time.Time, channels []string) left {
+	why := leftNothing
+	if msg := p.Message; msg != nil {
+		p.Message = nil
+		m, ok := meshproto.VerifyHeardMessage(msg.Channel, msg.Plain, p.Hash)
+		switch {
+		case !ok, p.Kind != meshproto.PayloadGroupText, channelHash(msg.Channel) != p.Channel:
+			why = leftUnverified
+		case !slices.Contains(channels, msg.Channel):
+			why = leftUnasked
+		case m.SentAt.Before(minSentAt), m.SentAt.After(now.Add(maxSentAhead)):
+			why = leftWrongClock
+		default:
+			p.Message = &m
+		}
+	}
+	if p.Advert != nil || p.Sender != "" {
+		sender, ok := meshproto.VerifyHeardAdvert(p.Advert, p.Hash)
+		if ok && p.Kind == meshproto.PayloadAdvert {
+			p.Sender = hex.EncodeToString(sender[:])
+		} else {
+			p.Advert, p.Sender, why = nil, "", leftUnverified
+		}
+	}
+	return why
+}
+
+// left is why verifyHeard left something out of a record.
+type left int
+
+const (
+	leftNothing    left = iota
+	leftUnverified      // it didn't check against the record's hash
+	leftUnasked         // a true message of a channel the relay didn't ask for
+	leftWrongClock      // a true message whose timestamp can't be right
+)
+
+// A message's SentAt is its sender's clock, which the relay can't check. It
+// only refuses what can't be right: a time before MeshCore existed (a clock
+// never set reads so) or more than a day ahead of the relay's own. The
+// message is then left out of its record, like any other the relay can't
+// vouch for the form of; a sender with a clock that wrong can't be placed in
+// time anyway.
+var minSentAt = time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+
+const maxSentAhead = 24 * time.Hour
+
+// channelHash is a public channel's 1-byte hash as a record gives it.
+func channelHash(name string) string {
+	key, _ := meshproto.PublicChannel(name)
+	return hex.EncodeToString([]byte{meshproto.ChannelHash(key)})
 }
 
 func validHeard(p HeardPacket) bool {

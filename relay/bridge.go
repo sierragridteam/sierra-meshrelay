@@ -20,6 +20,9 @@ type bridgeSession struct {
 	logs    logBudget
 	// What the bridge offered and the relay asked for (welcome.listen).
 	pushes, heard bool
+	// channels are the public channels whose messages the relay asked this
+	// session for (welcome.heard_channels).
+	channels []string
 }
 
 var upgrader = websocket.Upgrader{
@@ -278,7 +281,8 @@ func (r *Relay) attachBridge(s *bridgeSession, h *helloMsg, pinned, mismatch str
 	r.m.bridgeSessions.Add(1)
 	listen := r.listenFor(s, h)
 	s.conn.sendJSON(welcomeMsg{Type: "welcome", Session: s.id,
-		PingIntervalS: int(r.cfg.PingInterval / time.Second), ServerTime: rfc3339(now), Listen: listen})
+		PingIntervalS: int(r.cfg.PingInterval / time.Second), ServerTime: rfc3339(now), Listen: listen,
+		HeardChannels: s.channels})
 	if old != nil {
 		old.conn.close(CloseReplaced, "replaced by a newer session")
 	}

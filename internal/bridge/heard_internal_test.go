@@ -1,6 +1,9 @@
 package bridge
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -280,5 +283,87 @@ func TestSteadyClock(t *testing.T) {
 	// on; steady is built from readings that keep it.
 	if b.started.Round(0).Equal(b.started) && b.started.String() == b.started.Round(0).String() {
 		t.Fatal("started has no monotonic reading")
+	}
+}
+
+// When the relay stops asking for a channel, a message of it still waiting
+// doesn't go: not in what is buffered, and not in what is sent again.
+func TestChannelNoLongerAskedIsTakenOut(t *testing.T) {
+	h, _ := newTestBuffer()
+	both, _, _ := meshproto.NewHeardChannels([]string{"Public", "#fire"})
+	h.setChannels(both, refusedChannels{})
+	h.setOn(true)
+	h.start("node")
+	fire, _ := meshproto.HashtagChannelKey("#fire")
+	for _, key := range [][meshproto.ChannelKeySize]byte{meshproto.PublicChannelKey, fire, meshproto.PublicChannelKey, fire} {
+		p, err := meshproto.GroupTextPayload(key, 1, "Ann", "hello")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.read(append([]byte{meshproto.PushLogRxData, 0, 0}, meshproto.FloodPacket(meshproto.PayloadGroupText, p)...))
+	}
+	m, ok := h.next(0)
+	if !ok || len(m.Packets) != 4 || m.Packets[1].Message == nil || m.Packets[1].Message.Channel != "#fire" {
+		t.Fatalf("%+v", m)
+	}
+
+	public, _, _ := meshproto.NewHeardChannels([]string{"Public"})
+	var many []string
+	for i := range maxRefusedShown + 5 {
+		many = append(many, fmt.Sprintf("Family %d %s", i, make([]byte, 100)))
+	}
+	h.setChannels(public, refusedOf(many, []string{"#x", "#y"}))
+	again, _ := h.next(0)
+	if again.Seq != m.Seq || len(again.Packets) != 4 {
+		t.Fatalf("sent again as %+v", again)
+	}
+	for i, p := range again.Packets {
+		if (p.Message != nil) != (i%2 == 0) || p.Message != nil && p.Message.Channel != "Public" {
+			t.Fatalf("record %d after the change", i)
+		}
+	}
+	if _, r := h.reading(); len(r.notPublic) != maxRefusedShown || r.more != 5 || r.pastLimit != 2 ||
+		len(r.notPublic[1]) > maxRefusedNameSize || r.count() != maxRefusedShown+7 {
+		t.Fatalf("refused %+v", r)
+	}
+
+	// And with none asked, none is read.
+	h.setChannels(meshproto.HeardChannels{}, refusedChannels{})
+	h.took(m.Seq)
+	p, _ := meshproto.GroupTextPayload(meshproto.PublicChannelKey, 1, "Ann", "hello")
+	h.read(append([]byte{meshproto.PushLogRxData, 0, 0}, meshproto.FloodPacket(meshproto.PayloadGroupText, p)...))
+	if m, ok := h.next(0); !ok || len(m.Packets) != 1 || m.Packets[0].Message != nil {
+		t.Fatalf("%+v", m)
+	}
+}
+
+// A message never outgrows the control limit, however long its records' texts.
+func TestHeardMessageSizedByItsMessages(t *testing.T) {
+	h, _ := newTestBuffer()
+	public, _, _ := meshproto.NewHeardChannels([]string{"Public"})
+	h.setChannels(public, refusedChannels{})
+	h.setOn(true)
+	h.start("node")
+	p, err := meshproto.GroupTextPayload(meshproto.PublicChannelKey, 1, "<<<<<<<<", string(bytes.Repeat([]byte("&"), 150)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 30 {
+		h.read(append([]byte{meshproto.PushLogRxData, 0, 0}, meshproto.FloodPacket(meshproto.PayloadGroupText, p)...))
+	}
+	total := 0
+	for {
+		m, ok := h.next(time.Hour)
+		if !ok || len(m.Packets) == 0 {
+			break
+		}
+		if b, _ := json.Marshal(m); len(b) > meshproto.MaxControlBytes {
+			t.Fatalf("a heard message of %d bytes", len(b))
+		}
+		total += len(m.Packets)
+		h.took(m.Seq)
+	}
+	if total != 30 {
+		t.Fatalf("%d records sent of 30", total)
 	}
 }

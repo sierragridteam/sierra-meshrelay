@@ -1,7 +1,13 @@
 package bridge_test
 
 import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -61,7 +67,8 @@ func noHeard(t *testing.T, s *relaytest.Session, d time.Duration) {
 
 func TestHelloOffersListening(t *testing.T) {
 	h := start(t, setup{})
-	if got := h.session().Hello.Listen; len(got) != 2 {
+	want := []string{meshproto.ListenPushes, meshproto.ListenHeard, meshproto.ListenMessages}
+	if got := h.session().Hello.Listen; !slices.Equal(got, want) {
 		t.Fatalf("hello.listen = %v", got)
 	}
 }
@@ -244,7 +251,7 @@ func TestUnacknowledgedHeardIsSentAgain(t *testing.T) {
 	same := func(again meshproto.HeardMsg) {
 		t.Helper()
 		if again.Seq != first.Seq || again.Boot != first.Boot || again.From != first.From || again.To != first.To ||
-			len(again.Packets) != 1 || again.Packets[0] != first.Packets[0] || again.Now < first.Now {
+			len(again.Packets) != 1 || !reflect.DeepEqual(again.Packets[0], first.Packets[0]) || again.Now < first.Now {
 			t.Fatalf("first %+v\nagain %+v", first, again)
 		}
 	}
@@ -286,4 +293,164 @@ func TestRelayStopsAsking(t *testing.T) {
 	h.waitFor("forgotten", func(st bridge.Status) bool { return !st.SharesHeard && st.HeardBuffered == 0 })
 	_ = h.node.Push(rxFrame(0xBB))
 	noHeard(t, s2, 150*time.Millisecond)
+}
+
+// Public channel messages, and what must never be one.
+
+var privateKey = [meshproto.ChannelKeySize]byte{9, 8, 7, 6, 5, 4, 3, 2, 1, 9, 8, 7, 6, 5, 4, 3}
+
+// heardText is the frame a node reports a channel text message in.
+func heardText(t *testing.T, key [meshproto.ChannelKeySize]byte, sender, text string) []byte {
+	t.Helper()
+	p, err := meshproto.GroupTextPayload(key, 1765400000, sender, text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return heardFrame(meshproto.PayloadGroupText, p)
+}
+
+func heardFrame(kind int, payload []byte) []byte {
+	return append([]byte{meshproto.PushLogRxData, 0x10, 0xB0}, meshproto.FloodPacket(kind, payload)...)
+}
+
+func hashtagKey(t *testing.T, name string) [meshproto.ChannelKeySize]byte {
+	t.Helper()
+	key, err := meshproto.HashtagChannelKey(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+// expectRecords reads heard messages until they hold n records. Each is
+// checked for the marker by expectHeard.
+func expectRecords(t *testing.T, s *relaytest.Session, n int) []meshproto.HeardPacket {
+	t.Helper()
+	var all []meshproto.HeardPacket
+	for len(all) < n {
+		all = append(all, expectHeard(t, s).Packets...)
+	}
+	if len(all) != n {
+		t.Fatalf("%d records, want %d", len(all), n)
+	}
+	return all
+}
+
+// sameMessage says whether a record's message is the one wanted, and comes
+// with the proof of it.
+func sameMessage(p meshproto.HeardPacket, want *meshproto.HeardMessage) bool {
+	m := p.Message
+	verified, ok := meshproto.VerifyHeardMessage(m.Channel, m.Plain, p.Hash)
+	return ok && reflect.DeepEqual(*m, verified) && m.Channel == want.Channel && m.Sender == want.Sender &&
+		m.Text == want.Text && m.SentAt.Equal(want.SentAt)
+}
+
+func TestPublicChannelMessagesReported(t *testing.T) {
+	asked := []string{"Public", "#fire", "Family", "8b3387e9c5cdea6ac9e5edbaa115cd72"}
+	for i := range meshproto.MaxHeardChannels { // 14 more are taken, 2 are past the limit
+		asked = append(asked, fmt.Sprintf("#extra%d", i))
+	}
+	h := start(t, setup{listen: listenBoth, channels: asked, tune: fastHeard})
+	s := h.session()
+	h.ready(s)
+	advertKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{3}, ed25519.SeedSize))
+	public := heardText(t, meshproto.PublicChannelKey, "Ann", "road is open")
+	for _, f := range [][]byte{
+		public,
+		heardText(t, hashtagKey(t, "#fire"), "Ridge 2", "smoke to the north"),
+		heardText(t, hashtagKey(t, "#sierras"), "Bob", "SECRET not asked for"),
+		heardText(t, privateKey, "Cy", "SECRET family matter"),
+		heardFrame(meshproto.PayloadTextMessage, public[3:]), // a direct message, whatever is in it
+		heardFrame(meshproto.PayloadTextMessage, append([]byte{0xA1, 0xB2, 0x11, 0x22}, "SECRET direct"...)),
+		heardFrame(meshproto.PayloadAdvert, meshproto.AdvertPayload(advertKey, 1765400000, append([]byte{0x81}, "Test Repeater"...))),
+	} {
+		_ = h.node.Push(f)
+	}
+	got := expectRecords(t, s, 7)
+	want := []*meshproto.HeardMessage{
+		{Channel: "Public", Sender: "Ann", Text: "road is open", SentAt: time.Unix(1765400000, 0).UTC()},
+		{Channel: "#fire", Sender: "Ridge 2", Text: "smoke to the north", SentAt: time.Unix(1765400000, 0).UTC()},
+		nil, nil, nil, nil, nil,
+	}
+	for i, p := range got {
+		switch {
+		case (p.Message == nil) != (want[i] == nil), p.Message != nil && !sameMessage(p, want[i]):
+			t.Errorf("record %d: wrong message, or one where none may be", i)
+		case (p.Sender != "") != (i == 6):
+			t.Errorf("record %d: sender %q", i, p.Sender)
+		}
+	}
+	if sender, ok := meshproto.VerifyHeardAdvert(got[6].Advert, got[6].Hash); !ok || hex.EncodeToString(sender[:]) != got[6].Sender {
+		t.Error("the advert record doesn't prove its sender")
+	}
+	if got[6].Sender != hex.EncodeToString(advertKey.Public().(ed25519.PublicKey)) || got[6].Kind != meshproto.PayloadAdvert {
+		t.Errorf("advert record %+v", got[6])
+	}
+	st := h.bridge.Status()
+	if len(st.MessageChannels) != meshproto.MaxHeardChannels || !slices.Equal(st.MessageChannels[:2], []string{"Public", "#fire"}) ||
+		!slices.Equal(st.RefusedChannels, asked[2:4]) || st.RefusedMore != 0 || st.ChannelsPastLimit != 2 || !st.MessagesAllowed {
+		t.Fatalf("status: channels %q, refused %q, past the limit %d, allowed %v", st.MessageChannels, st.RefusedChannels, st.ChannelsPastLimit, st.MessagesAllowed)
+	}
+	// The bridge logs which channels, never what was said on them.
+	if logs := h.logs.String(); strings.Contains(logs, "road is open") || strings.Contains(logs, "Ann") || strings.Contains(logs, "smoke") {
+		t.Fatal("a message in the bridge's log")
+	}
+}
+
+func TestHostCanKeepMessagesToThemselves(t *testing.T) {
+	h := start(t, setup{listen: listenBoth, channels: []string{"Public", "#fire"}, tune: func(o *bridge.Options) {
+		fastHeard(o)
+		o.Config.Host.ShareMessages = false
+	}})
+	s := h.session()
+	if l := s.Hello.Listen; !slices.Equal(l, []string{meshproto.ListenPushes, meshproto.ListenHeard}) {
+		t.Fatalf("hello.listen = %v", l)
+	}
+	h.ready(s)
+	advertKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{4}, ed25519.SeedSize))
+	_ = h.node.Push(heardText(t, meshproto.PublicChannelKey, "Ann", "SECRET though public"))
+	_ = h.node.Push(heardFrame(meshproto.PayloadAdvert, meshproto.AdvertPayload(advertKey, 1765400000, nil)))
+	got := expectRecords(t, s, 2)
+	if got[0].Message != nil || got[0].Kind != meshproto.PayloadGroupText || got[0].Channel == "" {
+		t.Fatal("the record is kept, without its message")
+	}
+	if got[1].Sender != hex.EncodeToString(advertKey.Public().(ed25519.PublicKey)) {
+		t.Fatal("an advert's sender is part of the record")
+	}
+	if st := h.bridge.Status(); len(st.MessageChannels) != 0 || len(st.RefusedChannels) != 0 || st.MessagesAllowed || !st.SharesHeard {
+		t.Fatalf("status: channels %q, refused %q, allowed %v", st.MessageChannels, st.RefusedChannels, st.MessagesAllowed)
+	}
+}
+
+// A relay that names no channel (an older one) gets records as they were.
+func TestNoMessagesUnlessChannelsAreNamed(t *testing.T) {
+	h := start(t, setup{listen: listenBoth, tune: fastHeard})
+	s := h.session()
+	h.ready(s)
+	_ = h.node.Push(heardText(t, meshproto.PublicChannelKey, "Ann", "SECRET though public"))
+	if got := expectRecords(t, s, 1); got[0].Message != nil {
+		t.Fatal("a message nobody asked for")
+	}
+	if st := h.bridge.Status(); len(st.MessageChannels) != 0 || !st.MessagesAllowed {
+		t.Fatalf("status %+v", st)
+	}
+}
+
+// With share_heard off there are no records, so no messages either,
+// whatever share_messages says.
+func TestNoMessagesWithoutHeard(t *testing.T) {
+	h := start(t, setup{listen: listenBoth, channels: []string{"Public"}, tune: func(o *bridge.Options) {
+		fastHeard(o)
+		o.Config.Host.ShareHeard = false
+	}})
+	s := h.session()
+	if slices.Contains(s.Hello.Listen, meshproto.ListenMessages) {
+		t.Fatalf("hello.listen = %v", s.Hello.Listen)
+	}
+	h.ready(s)
+	_ = h.node.Push(heardText(t, meshproto.PublicChannelKey, "Ann", "SECRET though public"))
+	noHeard(t, s, 150*time.Millisecond)
+	if st := h.bridge.Status(); len(st.MessageChannels) != 0 || st.MessagesAllowed {
+		t.Fatalf("status %+v", st)
+	}
 }

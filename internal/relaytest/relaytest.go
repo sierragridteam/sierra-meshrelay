@@ -28,6 +28,8 @@ type Server struct {
 	PingIntervalS int
 	// Listen is sent as welcome.listen: what this relay asks bridges for.
 	Listen []string
+	// HeardChannels is sent as welcome.heard_channels.
+	HeardChannels []string
 	// NoHeardAck leaves heard messages unacknowledged (a relay that has
 	// stopped answering). Otherwise each is acknowledged as it is read.
 	NoHeardAck atomic.Bool
@@ -116,7 +118,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		control: make(chan json.RawMessage, 256), frames: make(chan []byte, 4096), closed: make(chan error, 1),
 	}
 	_ = sess.Send(meshproto.Welcome{Type: meshproto.TypeWelcome, Session: fmt.Sprintf("s_%d", s.dials.Load()),
-		PingIntervalS: s.PingIntervalS, ServerTime: time.Now().UTC().Format(time.RFC3339), Listen: s.Listen})
+		PingIntervalS: s.PingIntervalS, ServerTime: time.Now().UTC().Format(time.RFC3339), Listen: s.Listen, HeardChannels: s.HeardChannels})
 	s.sessions <- sess
 	for {
 		typ, data, err := conn.Read(ctx)

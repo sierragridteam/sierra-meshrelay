@@ -1,6 +1,7 @@
 package meshproto
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -10,8 +11,13 @@ import (
 // welcome.listen).
 const (
 	// ListenHeard: a record of each packet the node's radio receives, sent
-	// in heard messages. Never the packet's payload.
+	// in heard messages. Never the packet's payload, but for what
+	// ListenMessages adds.
 	ListenHeard = "heard"
+	// ListenMessages (hello.listen only): this bridge will also put a public
+	// channel's text messages in its heard records, for the channels the
+	// relay names in welcome.heard_channels (heardmessage.go).
+	ListenMessages = "messages"
 	// ListenPushes: the node's PushBinaryResponse frames (answers that arrive
 	// on their own, such as a repeater's telemetry push), forwarded as binary
 	// messages while no client is attached.
@@ -39,6 +45,7 @@ const (
 // MeshCore payload types (packet header bits 2-5) a heard record names.
 const (
 	PayloadTextMessage  = 0x02 // a direct message
+	PayloadAdvert       = 0x04 // a node announcing itself
 	PayloadGroupText    = 0x05 // a channel message
 	PayloadGroupData    = 0x06
 	PayloadTrace        = 0x09
@@ -53,8 +60,13 @@ const MaxHeardPackets = 24
 const maxPathBytes = 64
 
 // HeardPacket is one packet a node's radio received, reduced to what says
-// how it travelled. It holds nothing of the payload: no text, and for a
-// direct message no source or destination.
+// how it travelled. Of the payload it holds only what is public: an advert,
+// which a node sends in the clear to say who it is (Advert, and the key it
+// announces in Sender), and, for the public channels the relay named and the
+// host allows, a channel text message (Message). Both come with what lets
+// whoever gets the record check them against Hash. Nothing of any other
+// payload: no private channel's or direct message's text, and for a direct
+// message no source or destination.
 type HeardPacket struct {
 	// At is when the bridge read it from the node, in Unix milliseconds by
 	// the bridge's clock.
@@ -76,6 +88,20 @@ type HeardPacket struct {
 	Scoped bool `json:"scoped,omitempty"`
 	// Channel is a channel packet's 1-byte channel hash (2 hex characters).
 	Channel string `json:"channel,omitempty"`
+	// Sender is, for an advert, the public key of the node it announces (64
+	// hex characters), once the advert's signature has been checked. Empty
+	// for every other packet. It is read from Advert, which proves it.
+	Sender string `json:"sender,omitempty"`
+	// Advert is, for such an advert, its whole payload as received: the
+	// node's key, a timestamp, the signature and the app data (the node's
+	// name and, if it gives one, its position), all of which the node sends
+	// in the clear (base64 in JSON). With the record's hash it is the proof
+	// of Sender (VerifyHeardAdvert).
+	Advert []byte `json:"advert,omitempty"`
+	// Message is a channel text message read on the bridge's machine: only
+	// for a public channel the relay asked for (welcome.heard_channels), and
+	// only if the host shares messages. Nil otherwise.
+	Message *HeardMessage `json:"message,omitempty"`
 }
 
 // HeardMsg reports what a node's radio received over one stretch of
@@ -113,18 +139,25 @@ type HeardAck struct {
 
 // ParseHeard reduces a PushLogRxData frame to a HeardPacket (without At).
 // It reports false for any other frame, a packet too short to be one, or a
-// packet format version it doesn't know.
+// packet format version it doesn't know. It reads no message: for that, see
+// HeardChannels.ParseHeard.
 func ParseHeard(frame []byte) (HeardPacket, bool) {
+	p, _, ok := parseHeard(frame)
+	return p, ok
+}
+
+// parseHeard is ParseHeard, and gives the packet's payload too.
+func parseHeard(frame []byte) (HeardPacket, []byte, bool) {
 	var p HeardPacket
 	if len(frame) < 3+2 || frame[0] != PushLogRxData {
-		return p, false
+		return p, nil, false
 	}
 	p.SNR = float64(int8(frame[1])) / 4
 	p.RSSI = int(int8(frame[2]))
 	raw := frame[3:]
 	header := raw[0]
 	if header>>payloadVersionShift != 0 {
-		return p, false
+		return p, nil, false
 	}
 	p.Route = int(header & 0x03)
 	p.Kind = int(header >> 2 & 0x0F)
@@ -134,14 +167,14 @@ func ParseHeard(frame []byte) (HeardPacket, bool) {
 		p.Scoped = true
 	}
 	if len(raw) <= i {
-		return p, false
+		return p, nil, false
 	}
 	pathLen := raw[i]
 	i++
 	p.Hops = int(pathLen & 0x3F)
 	size := int(pathLen>>6) + 1
 	if size > 3 || p.Hops*size > maxPathBytes || len(raw) < i+p.Hops*size {
-		return p, false
+		return p, nil, false
 	}
 	if p.Hops > 0 {
 		p.HashSize = size
@@ -149,7 +182,7 @@ func ParseHeard(frame []byte) (HeardPacket, bool) {
 	}
 	payload := raw[i+p.Hops*size:]
 	if len(payload) == 0 {
-		return p, false
+		return p, nil, false
 	}
 	// Packet::calculatePacketHash: SHA-256 over the payload type, the path
 	// length for a trace (as a uint16), and the payload; the first 8 bytes.
@@ -165,5 +198,10 @@ func ParseHeard(frame []byte) (HeardPacket, bool) {
 	if p.Kind == PayloadGroupText || p.Kind == PayloadGroupData {
 		p.Channel = hex.EncodeToString(payload[:1])
 	}
-	return p, true
+	if p.Kind == PayloadAdvert {
+		if sender, ok := advertSender(payload); ok {
+			p.Sender, p.Advert = hex.EncodeToString(sender[:]), bytes.Clone(payload)
+		}
+	}
+	return p, payload, true
 }

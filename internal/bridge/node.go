@@ -263,9 +263,7 @@ func (b *Bridge) fromNode(f []byte) {
 	}
 	b.framesFromNode.Add(1)
 	if len(f) > 0 && f[0] == meshproto.PushLogRxData {
-		if p, ok := meshproto.ParseHeard(f); ok {
-			b.heard.add(p)
-		}
+		b.heard.read(f)
 	}
 	s := b.currentSession()
 	if s == nil {

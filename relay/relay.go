@@ -77,6 +77,22 @@ type Config struct {
 	// lease (ListenHeard, ListenPushes; see listen.go). Empty asks for
 	// nothing: frames from an unleased node are dropped, as before.
 	Listen []string
+	// HeardChannels names the public channels whose text messages bridges
+	// are asked to put in their heard records (HeardPacket.Message), with
+	// ListenHeard: PublicChannelName, or a hashtag name such as "#fire". At
+	// most MaxHeardChannels; a name that isn't a public channel's is left
+	// out (HeardChannelNames says which are taken). Only a name is sent: the
+	// bridge works out the key, and its host can decline (hello.listen has
+	// no ListenMessages then, and no record of theirs carries a message).
+	// The relay chooses these names, and a hashtag channel is public only in
+	// that its name is its key: name one only if its users take it as public.
+	//
+	// HeardChannels governs messages and nothing else. With ListenHeard
+	// alone, a bridge that knows how already puts an advert and its sender
+	// in the advert's record (HeardPacket.Advert, Sender). The relay checks
+	// both kinds against the record's hash and leaves out what fails, the
+	// record staying (Heard.Unverified, Unasked and WrongClock count them).
+	HeardChannels []string
 }
 
 func (c Config) withDefaults() Config {
@@ -150,11 +166,13 @@ type Relay struct {
 	lockout *ipLockout
 	pairs   *pairingState
 
-	logMu      sync.Mutex
-	listener   Listener                // guarded by mu
-	logPending map[string]*pendingLogs // bridge log lines waiting to be written
-	debug      map[string]bool
-	m          metrics
+	logMu    sync.Mutex
+	listener Listener // guarded by mu
+	// heardChannels is Config.HeardChannels as bridges are asked for it.
+	heardChannels []string
+	logPending    map[string]*pendingLogs // bridge log lines waiting to be written
+	debug         map[string]bool
+	m             metrics
 
 	lifeMu  sync.Mutex         // guards cancel and halted: Init runs on prefab's goroutine, Stop on the handoff's
 	cancel  context.CancelFunc // stops Run; set by Init
@@ -293,10 +311,14 @@ type metrics struct {
 	framesRefused  atomic.Int64 // nodepolicy: either direction
 	pushes         atomic.Int64 // binary responses handed to the listener
 	heardPackets   atomic.Int64 // heard records handed to the listener
-	authFailures   atomic.Int64
-	bridgeSessions atomic.Int64 // total accepted
-	leases         atomic.Int64 // total granted
-	clientConns    atomic.Int64 // currently open client sockets
+	// Records handed on without the message, advert or sender they came
+	// with (verifyHeard): it didn't check; a true message of a channel not
+	// asked for; a true message with a timestamp that can't be right.
+	heardUnverified, heardUnasked, heardWrongClock atomic.Int64
+	authFailures                                   atomic.Int64
+	bridgeSessions                                 atomic.Int64 // total accepted
+	leases                                         atomic.Int64 // total granted
+	clientConns                                    atomic.Int64 // currently open client sockets
 }
 
 // New builds a relay over an open store (the SQLite *Store from OpenStore, or
@@ -318,6 +340,12 @@ func New(ctx context.Context, cfg Config, st Storage) *Relay {
 	}
 	if r.gate == nil {
 		r.gate = openGate{}
+	}
+	var refused []string
+	r.heardChannels, refused = HeardChannelNames(cfg.HeardChannels)
+	if len(refused) > 0 {
+		logging.Warnw(r.ctx, "HeardChannels: left out what isn't a public channel's name (\"Public\" or a hashtag name), or is past the limit",
+			"left_out", len(refused), "asked", len(r.heardChannels))
 	}
 	for _, g := range cfg.DebugPayloadGateways {
 		r.debug[g] = true
@@ -840,8 +868,16 @@ type MetricsSnapshot struct {
 	FramesRefused  int64 `json:"frames_refused_total"`
 	Pushes         int64 `json:"pushes_total"`
 	HeardPackets   int64 `json:"heard_packets_total"`
-	AuthFailures   int64 `json:"auth_failures_total"`
-	AuthLockedIPs  int   `json:"auth_locked_ips"`
+	// Heard records whose message or advert sender the relay left out:
+	// HeardUnverified because it didn't check against the record's hash,
+	// HeardUnasked a message of a channel the relay didn't ask that bridge
+	// for, HeardWrongClock a message whose own timestamp is before 2020 or
+	// more than a day ahead.
+	HeardUnverified int64 `json:"heard_unverified_total"`
+	HeardUnasked    int64 `json:"heard_unasked_total"`
+	HeardWrongClock int64 `json:"heard_wrong_clock_total"`
+	AuthFailures    int64 `json:"auth_failures_total"`
+	AuthLockedIPs   int   `json:"auth_locked_ips"`
 }
 
 // Metrics snapshots the counters.
@@ -850,7 +886,8 @@ func (r *Relay) Metrics() MetricsSnapshot {
 		BridgeSessions: r.m.bridgeSessions.Load(), LeasesTotal: r.m.leases.Load(),
 		ClientConns: r.m.clientConns.Load(), FramesToNode: r.m.framesToNode.Load(),
 		FramesFromNode: r.m.framesFromNode.Load(), FramesDropped: r.m.framesDropped.Load(),
-		Pushes: r.m.pushes.Load(), HeardPackets: r.m.heardPackets.Load(),
+		Pushes: r.m.pushes.Load(), HeardPackets: r.m.heardPackets.Load(), HeardUnverified: r.m.heardUnverified.Load(),
+		HeardUnasked: r.m.heardUnasked.Load(), HeardWrongClock: r.m.heardWrongClock.Load(),
 		FramesRefused: r.m.framesRefused.Load(), AuthFailures: r.m.authFailures.Load(), AuthLockedIPs: r.lockout.locked(r.now()),
 	}
 	r.mu.Lock()

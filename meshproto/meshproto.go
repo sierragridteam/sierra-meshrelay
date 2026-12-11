@@ -165,7 +165,9 @@ type Hello struct {
 	Node     Node   `json:"node"`
 	// Listen names what this bridge can pass along while no client is
 	// attached (ListenHeard, ListenPushes). The relay answers with the ones it
-	// wants in welcome.listen.
+	// wants in welcome.listen. ListenMessages says the bridge will also read
+	// public channels' messages; the relay answers that with
+	// welcome.heard_channels.
 	Listen []string `json:"listen,omitempty"`
 }
 
@@ -179,6 +181,11 @@ type Welcome struct {
 	// Listen is what the relay wants of hello.listen. The bridge does only
 	// what both messages name.
 	Listen []string `json:"listen,omitempty"`
+	// HeardChannels names the public channels whose text messages the relay
+	// wants in heard records: PublicChannelName or a hashtag name, at most
+	// MaxHeardChannels. A name only, never a key. The bridge leaves out any
+	// other name, and all of them if its host doesn't share messages.
+	HeardChannels []string `json:"heard_channels,omitempty"`
 }
 
 // NodeStatus reports a node change (bridge → relay). Node's fields are

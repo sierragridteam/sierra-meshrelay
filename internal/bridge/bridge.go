@@ -7,6 +7,7 @@
 // otherwise the only companion parsing is the identity check at node link-up.
 //
 // Never log frame payloads. They can carry private messages and channel keys.
+// Nor a channel message's text or sender name read for a heard record (heard.go).
 package bridge
 
 import (
@@ -188,10 +189,20 @@ type Status struct {
 	// Listening (heard.go). ForwardsPushes and SharesHeard say what the relay
 	// asked for and this bridge does; IdlePushes counts pushes forwarded with
 	// no client attached, HeardSent the heard records the relay took and
-	// HeardBuffered those waiting for it.
+	// HeardBuffered those waiting for it. MessageChannels are the public
+	// channels whose messages (sender name, text and timestamp) go in those
+	// records now. RefusedChannels are names the relay asked for that aren't
+	// public channels' (the first few, cut short), RefusedMore how many more
+	// of those there were, and ChannelsPastLimit how many public channels it
+	// asked for beyond the limit. MessagesAllowed is the host's share_messages.
 	ForwardsPushes, SharesHeard bool
 	IdlePushes, HeardSent       int64
 	HeardBuffered               int
+	MessageChannels             []string
+	RefusedChannels             []string
+	RefusedMore                 int
+	ChannelsPastLimit           int
+	MessagesAllowed             bool
 
 	Paused     bool
 	PauseUntil time.Time // zero while paused: until resumed
@@ -233,6 +244,10 @@ func (b *Bridge) Status() Status {
 		st.ForwardsPushes = b.session.pushes
 	}
 	st.SharesHeard, st.HeardBuffered, st.HeardSent = b.heard.counts()
+	var refused refusedChannels
+	st.MessageChannels, refused = b.heard.reading()
+	st.RefusedChannels, st.RefusedMore, st.ChannelsPastLimit = refused.notPublic, refused.more, refused.pastLimit
+	st.MessagesAllowed = b.opts.Config.Host.ShareHeard && b.opts.Config.Host.ShareMessages
 	return st
 }
 

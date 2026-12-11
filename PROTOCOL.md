@@ -29,6 +29,7 @@ Why this split:
 | Bridge logs (`log`) | Done | Done (`host.send_logs`) | n/a |
 | Updates (`update_available`) | Done (`PUT /bridge-update`) | Done (signed releases; `host.auto_update`) | n/a |
 | Listening with no client attached (`listen`, `heard`) | Done (`Config.Listen`, `Listener`) | Done (`host.share_heard`) | n/a |
+| Public channel messages and advert senders in `heard` (`heard_channels`) | Done (`Config.HeardChannels`) | Done (`host.share_messages`) | n/a |
 | Leave, diagnostics bundle | Not yet built | Not started | n/a |
 | Client tickets (browser auth) | Not yet built | n/a | Not started |
 | Client relay transport | n/a | `connect` shim done | Not started |
@@ -133,7 +134,7 @@ A refused command never reaches the node. The lease holder gets `RESP_CODE_DISAB
   "agent": { "name": "meshbridge", "version": "0.3.1", "os": "linux", "arch": "arm64" },
   "link": { "kind": "serial", "detail": "/dev/ttyACM0" },
   "node": { "state": "connected", "pubkey": "a1b2…64 hex", "name": "SIERRA-GW-avery-ridge", "fw": "1.18.0", "model": "Heltec V4" },
-  "listen": ["heard", "pushes"]
+  "listen": ["pushes", "heard", "messages"]
 }
 ```
 
@@ -150,10 +151,11 @@ A refused command never reaches the node. The lease holder gets `RESP_CODE_DISAB
 ### `welcome` (relay → bridge)
 
 ```json
-{ "type": "welcome", "session": "s_7f3c…", "ping_interval_s": 25, "server_time": "2026-11-03T22:51:00Z", "listen": ["pushes"] }
+{ "type": "welcome", "session": "s_7f3c…", "ping_interval_s": 25, "server_time": "2026-11-03T22:51:00Z",
+  "listen": ["heard", "pushes"], "heard_channels": ["Public", "#fire"] }
 ```
 
-The bridge must not send binary messages before `welcome`. `listen` (optional) is what the relay wants of `hello.listen`.
+The bridge must not send binary messages before `welcome`. `listen` (optional) is what the relay wants of `hello.listen`. `heard_channels` (optional) names the public channels whose messages the relay wants in `heard` records. See Listening below.
 
 ### `node_status` (bridge → relay, on any change)
 
@@ -200,12 +202,22 @@ A node's radio hears the mesh all the time, and some answers arrive when nobody 
 - `hello.listen` is what the bridge offers. `welcome.listen` is what the relay wants of that. The bridge does only what both name. Either side may omit the field: then nothing is passed along, as before this existed. Unknown names are ignored.
 - **`pushes`**: while no client is attached, the bridge forwards binary messages whose companion code is `PUSH_CODE_BINARY_RESPONSE` (`0x8C`), and nothing else. With a client attached every frame goes to it as always; the relay copies the `0x8C` ones to its listener.
 - **`heard`**: the bridge reduces each `PUSH_CODE_LOG_RX_DATA` (`0x88`) frame to a record, on the host's machine, and sends records in `heard` messages, whether or not a client is attached. The frame itself is never forwarded for this. A host turns it off with `host.share_heard = false`; the bridge then doesn't offer it.
+- **`messages`** (in `hello.listen` only): the bridge will also read the text messages of public channels into its `heard` records. The relay answers with `welcome.heard_channels`, not in `welcome.listen`. A host turns it off with `host.share_messages = false`; the bridge then doesn't offer it, and ignores `heard_channels`. See "Public channel messages" below.
 
 ```json
 { "type": "heard", "boot": "5f1c09a2d47be310", "seq": 412, "node": "a1b2…64 hex",
   "from": 1765400000000, "to": 1765400005000, "now": 1765400005010, "lost": 2,
   "packets": [ { "t": 1765400001200, "hash": "6caca94c6595976e", "route": 1, "kind": 5, "hops": 2,
-                 "hash_size": 1, "path": "aabb", "snr": -4.5, "rssi": -97, "channel": "a1" } ] }
+                 "hash_size": 1, "path": "aabb", "snr": -4.5, "rssi": -97, "channel": "a1" },
+               { "t": 1765400001900, "hash": "e802f15171aff2c1", "route": 1, "kind": 5, "hops": 2,
+                 "hash_size": 1, "path": "aabb", "snr": -4.5, "rssi": -97, "channel": "1a",
+                 "message": { "channel": "#fire", "plain": "JN45aQBSaWRnZSAyOiBzbW9rZSBzZWVuIHRvIHRoZSBub3J0aA==",
+                              "sender": "Ridge 2", "text": "smoke seen to the north",
+                              "sent_at": "2025-12-10T20:55:00Z" } },
+               { "t": 1765400002400, "hash": "8f007a599b2c48e7", "route": 1, "kind": 4, "hops": 0,
+                 "snr": 5, "rssi": -60,
+                 "sender": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+                 "advert": "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0izA3TlpJ3azBf7tomcAZo/lDEaPM9OXDMaGD7PUzAHXGSghp1AwOmO7M/G+TpL4Ei3EEAt10EELuLyLaOAu3xNo6nscCoFU" } ] }
 { "type": "heard_ack", "seq": 412 }
 ```
 
@@ -222,17 +234,66 @@ A node's radio hears the mesh all the time, and some answers arrive when nobody 
 | `hops`, `hash_size`, `path` | The path as received: hop count, bytes per hop, and the hops in hex. `scoped` is true when the packet carried transport codes. |
 | `snr`, `rssi` | dB and dBm at this radio. |
 | `channel` | For a channel packet (kinds 5 and 6), its 1-byte channel hash. |
+| `advert`, `sender` | For an advert (kind 4) whose signature holds: `advert` is the advert's whole payload as received, in base64: the node's key, its timestamp, the signature and the app data (the node's name and, if it gives one, its position), 100 to 132 bytes. `sender` is the public key it announces, 64 hex characters, read from it. Absent on every other record. `advert` with `hash` proves `sender`: see "Advert senders". |
+| `message` | For a text message on a public channel the relay asked for. `channel` is the name as asked. `plain`, in base64, is the message's raw bytes as they were on the air, decrypted: a 4-byte timestamp, a type byte, then `<sender>: <text>` exactly as sent, up to, and without, its first NUL. Nothing is cleaned out of `plain`: it holds any control or format characters the sender put in. With `channel` and `hash` it proves the message: see "Public channel messages". `sender`, `text` and `sent_at` (RFC 3339) are read from `plain` and cleaned, for convenience. **A receiver that reads `plain` itself must clean it the same way before showing it** (remove Unicode Cc and Cf; turn tab, CR, LF, Zl and Zp into a space), or call `meshproto.VerifyHeardMessage`, which checks `plain` and returns the cleaned fields. Absent on every other record. |
 
 Rules:
-- **A record holds nothing of the payload.** No text, no ciphertext, and for a direct message neither the source nor the destination hash. Verified against MeshCore v1.19.0 `Packet.cpp` (`writeTo`, `calculatePacketHash`) and `docs/packet_format.md`.
-- A message carries at most 24 records. The bridge sends what it has every 5 s, and a message with no records once a minute, so that a quiet radio isn't mistaken for a bridge that wasn't listening. **Time no message covers is time the bridge wasn't listening**, and must be read as unknown, never as "heard nothing".
-- **Acknowledged, one at a time.** The bridge sends one heard message and waits for its `heard_ack` before the next; a write that succeeded isn't delivery. Until it is acknowledged the bridge sends the same message again, unchanged but for `now`: every 45 s on the session, and at the first send of the next. A bridge must not send a later `seq` while an earlier one is unacknowledged: the relay takes them in order and treats a lower `seq` than it has taken as a repeat. The relay takes a `seq` it has already taken from that `boot` by acknowledging it again and nothing more, so a message is handed on once while the relay runs. A relay restart forgets what it took, so whoever stores the records must tolerate a repeat, keyed by `node`, `boot`, `seq` and the record's place in `packets` as sent (not by its time, which the relay estimates anew).
+- **A record holds nothing of the payload but what is public.** That is an advert (`advert`, `sender`) and a public channel message (`message`), both described below, and both carried in a form the receiver can check against `hash`. Everything else stays on the host's machine: no ciphertext, no text of a private channel or of a direct message, and for a direct message neither the source nor the destination hash. Verified against MeshCore v1.19.0 `Packet.cpp` (`writeTo`, `calculatePacketHash`) and `docs/packet_format.md`.
+- A message carries at most 24 records, and fewer when they hold messages or adverts, so that it stays under the 8 KiB limit: the bridge fills it by size (a record with a message is up to about 1.7 KB, one with an advert up to about 0.7 KB). The bridge sends what it has every 5 s, and a message with no records once a minute, so that a quiet radio isn't mistaken for a bridge that wasn't listening. **Time no message covers is time the bridge wasn't listening**, and must be read as unknown, never as "heard nothing".
+- **Acknowledged, one at a time.** The bridge sends one heard message and waits for its `heard_ack` before the next; a write that succeeded isn't delivery. Until it is acknowledged the bridge sends the same message again, unchanged but for `now` (and for a `message` of a channel the relay has since stopped asking for, which is taken out): every 45 s on the session, and at the first send of the next. A bridge must not send a later `seq` while an earlier one is unacknowledged: the relay takes them in order and treats a lower `seq` than it has taken as a repeat. The relay takes a `seq` it has already taken from that `boot` by acknowledging it again and nothing more, so a message is handed on once while the relay runs. A relay restart forgets what it took, so whoever stores the records must tolerate a repeat, keyed by `node`, `boot`, `seq` and the record's place in `packets` as sent (not by its time, which the relay estimates anew).
 - The relay acknowledges a message it can't use as well (wrong node, times that don't hold together): it would be no more usable sent again. It does not acknowledge one it has nobody to hand to; the bridge keeps that.
 - **The bridge's clock for these never steps back.** It is the wall clock when the bridge started plus the time it has run, and every `t`, `from`, `to` and `now` is read from it in order, so `from` ≤ `t` ≤ `to` ≤ `now` always holds. It can be wrong by any amount; the relay corrects it from `now`.
 - **Sleep ends a stretch.** The time a computer has run doesn't count the time it slept. The bridge reads its clock every 5 s; when the wall clock has gained more than 5 s on it since the last reading, the bridge takes it that the computer slept: the stretch ends at that last reading, the clock moves up by the gain, and a new stretch starts. A wall clock set forward looks the same and is treated the same; records stamped before it keep times as wrong as the clock was. A wall clock set back changes nothing.
 - While the relay is unreachable the bridge keeps up to 4,096 records and 64 stretches in memory and sends them when it returns. A bridge restart loses them.
 - The bridge keeps nothing until a relay has asked, and forgets what it kept when a relay stops asking.
 - The relay accepts `heard` only on a session it asked, and only for the gateway's pinned node (`node`), whether or not that node is still connected.
+
+#### Advert senders
+
+An advert (`kind` 4) is how a node announces itself: it is sent in the clear to every radio in range. Its payload is the node's 32-byte public key, a 4-byte timestamp, a 64-byte Ed25519 signature over key, timestamp and app data, then up to 32 bytes of app data (MeshCore `companion-v1.19.0`, `Mesh::createAdvert`).
+
+The bridge reports an advert when its payload is 100 to 132 bytes (the fixed part and at most 32 bytes of app data) and the signature verifies against the key over key, timestamp and all of the app data. The record then carries `advert`, the whole payload as received, and `sender`, the key.
+
+That is the firmware's check (`Mesh::onRecvPacket`) made stricter in one thing. The firmware cuts app data to 32 bytes before it checks the signature, so it also takes an advert with more bytes after them, and no signature covers those. Anyone could add such bytes to a node's true advert and so make any number of packets, each with its own hash, each "by" that node. An advert payload longer than 132 bytes is therefore reported as a record with no `advert` and no `sender`, and `VerifyHeardAdvert` refuses it. Stock firmware never sends one: `Mesh::createAdvert` refuses app data over 32 bytes and puts nothing after it.
+
+**Anyone holding the record can verify it** (`meshproto.VerifyHeardAdvert(payload, hash)`), and the relay does before it hands a record on:
+
+1. the first 8 bytes of SHA-256 over the byte `0x04` and `advert` are the record's `hash` (`Packet::calculatePacketHash`: the payload type, then the payload, nothing else for an advert): this advert is the packet the record is of, as far as an 8-byte hash says;
+2. the signature in `advert` is the key's own over every other byte of it: only the node that holds the key made this advert.
+
+`sender` is then read from `advert`. A record whose `advert` fails either check, or that has a `sender` and no `advert`, is handed on without both and counted (`heard_unverified_total`).
+
+What that is worth: the claim "node K made this advert" rests on the signature and is as strong as Ed25519, whatever the hash. The hash only ties the advert to the record, at the strength of 8 bytes (see "What that proves" below): someone who holds a key of their own can look for an advert of theirs whose hash equals that of a packet already heard, at about 2^64/N tries for N packets. What a host can do cheaply is what anyone in radio range can: report an advert the node really sent, at a time or place it wasn't heard (a replay). The record's path and signal are the bridge's word, as before.
+
+**What leaves the host.** The whole advert payload: the node's key, the advert's timestamp, its signature, and the app data, which holds the node's name and, when the node gives one, its position. A node sends all of it unencrypted, and the mesh repeats it; it is the same data MeshCore maps show. It leaves the host's machine inside `advert`, for every advert the radio hears. A bridge that reports `heard` reports this; it isn't a separate choice and doesn't depend on `heard_channels`. `host.share_heard = false` is its switch.
+
+#### Public channel messages
+
+Until this existed, no byte of a payload left the host's machine. Public channel messages are the one exception, and it is narrow by construction:
+
+- **The relay asks by name only.** `welcome.heard_channels` is a list of at most 16 names. A name is either `Public`, the firmware's built-in public channel whose key is published (`PUBLIC_GROUP_PSK` in MeshCore `examples/companion_radio/MyMesh.cpp`), or a hashtag name such as `#fire`, whose key is the first 16 bytes of SHA-256 over the name (MeshCore `docs/companion_protocol.md`, "Channel Types"). Anyone with a radio reads `Public`; anyone who knows or can guess a hashtag channel's name reads that channel.
+- **A hashtag channel is public by that rule, whatever its users take it for.** A group that keeps a hashtag name to itself and uses it as a private channel is not private: whoever learns or guesses the name reads it, and so does a bridge whose relay names it. The relay chooses the names, and nothing in the protocol tells it which hashtag channels their users think of as public. That judgment is the relay operator's. What the protocol does give the host is the list: `meshbridge status` shows every name the relay asked for, the ones reported and the ones refused.
+- **There is no field for a key**, and no name leads to a private channel: a private channel's key is random, and the bridge only ever derives a key from one of those two rules. The bridge ignores any other name (`public`, `Family`, a key in hex) and shows the host that it was asked. Public channels' names past the 16th are ignored too, and status says how many.
+- **A name is what it looks like.** A name holding a control character, a Unicode format character (category Cf: direction overrides, zero-width spaces and joiners, a byte order mark) or a line or paragraph separator (Zl, Zp) is refused, as it could pass for another name on the host's screen. Status prints names in quotes with everything outside plain ASCII as an escape.
+- **The bridge reads the message on the host's machine.** For a channel text packet (`kind` 5) whose 1-byte channel hash is a requested channel's, it checks the packet's 2-byte MAC with that channel's key. Channels can share a hash, so a mismatch means "not this channel" and the next requested channel with that hash is tried. When the MAC holds it decrypts (AES-128, each block alone) and reads the plaintext as the firmware does (`BaseChatMesh::onGroupDataRecv`): a 4-byte timestamp, a type byte, then `<sender>: <text>` up to the first NUL. It reports a message only if the type is plain text (the type byte's upper six bits are 0), the name and the text are valid UTF-8, the name is 1 to 64 bytes and the text 1 to 160. Characters a reader can't see for what they are are removed from both: control characters (Cc) and format characters (Cf). A tab, a line break, or a line or paragraph separator (Zl, Zp) becomes a space. A name or text with nothing visible left is not reported. The timestamp is reported as it is.
+- **Anything else is the record it always was**, with no `message`: another channel, a private channel, a wrong MAC, a signed or CLI text type, text that isn't UTF-8, a name or text over the size. Channel data packets (`kind` 6) and direct messages (`kind` 2) are never looked at.
+- A 2-byte MAC and a 1-byte hash mean a packet of another channel passes both about once in 16 million packets (once in 65,536 of those that share the hash). What comes out then is noise, since it was encrypted with another key: it is not that channel's text, and it would also have to be valid UTF-8 with a `: ` in it to be reported.
+- **What leaves the host** for such a message is `plain`: the raw bytes as sent (timestamp, type byte, the name and the text), including any characters that are cleaned out of the derived `sender` and `text`. Nothing else of the packet does.
+- **The host decides.** `host.share_messages = false` keeps the records and never the `message`; `host.share_heard = false` stops the records altogether. `meshbridge status` names the channels whose messages are being reported, and any name it refused.
+- **Anyone holding the record can verify the message** (`meshproto.VerifyHeardMessage(channel, plain, hash)`). Pad `plain` with zeros to a whole number of 16-byte blocks, encrypt each block alone with the channel's key (AES-128), put in front the first 2 bytes of HMAC-SHA256 over the ciphertext (keyed with the key followed by 16 zero bytes) and, in front of that, the channel hash byte. The first 8 bytes of SHA-256 over the byte `0x05` and that payload must be the record's `hash` (`Packet::calculatePacketHash`: the payload type, then the payload, nothing else for a channel text packet). Then `plain` is taken as what the packet with that hash said (how strongly: see "What that proves" below), and `sender`, `text` and `sent_at` are read from it and cleaned. A sender may pad with more zero blocks than needed, so each length up to the largest packet (176 bytes of plaintext) is tried. `plain` must be 5 to 176 bytes with no NUL after its fifth byte.
+- **The bridge reports only what verifies**, by doing that round trip itself. Read in the `companion-v1.19.0` source, every channel text packet the firmware makes does: `Utils::encrypt` pads the last block with zeros and adds nothing else, and both callers that send channel text pass the text's length without its NUL (`BaseChatMesh::sendGroupMessage`, and `examples/simple_secure_chat/main.cpp`, which passes `5 + strlen`). Other firmware and other clients were not looked at. A packet with anything but zeros after its text's first NUL is one the firmware would show but no record reports a message for, since the text alone can't give the packet back.
+- **The relay verifies before it hands a record on.** It keeps a `message` only on a `kind` 5 record, whose `plain` verifies against `hash` for a channel whose hash is the record's `channel`, that it asked that session for, and whose timestamp is from 2020-01-01 to one day ahead of the relay's clock. It reads the sender name, text and timestamp from `plain` itself, cleaned as the bridge cleans them, whatever the bridge put in those fields. Otherwise it drops the `message` and keeps the record, counting which it was: `heard_unverified_total` (it didn't verify), `heard_unasked_total` (a true message of a channel not asked for) or `heard_wrong_clock_total` (a true message with a timestamp outside those bounds). A node whose clock was never set is not rare on a mesh; for now its messages are dropped like the others, and the third counter says how many. Inside the bounds the timestamp is still the sender's word.
+- **What that proves, and how strongly.** The binding is the firmware's 8-byte packet hash, the same one every node uses to tell a packet it has seen from a new one (`SimpleMeshTables::wasSeen`). So a verified `plain` is what the packet with that hash said, to the strength of 64 bits and no more:
+  - to pass other words off under the hash of one given packet takes about 2^64 tries;
+  - under any one of N packets already heard, about 2^64/N;
+  - whoever writes both texts can find two with the same hash in about 2^32 tries, send one and have a bridge of theirs report the other.
+
+  One gateway's host can't cheaply publish a text under the hash of a packet other gateways heard, and the first record to arrive has no say over the rest. A consumer that needs more than 64 bits compares `plain` (or `advert`) across the gateways that reported a hash; the relay does not, it checks each record alone. None of this proves the packet was ever on the air: a public channel's key is public, so anyone can make a packet, and so its hash, for any text under any name; a host who invents one could as well have sent it from a radio. In short, a message or an advert sender in a record can be forged only by someone who could also have transmitted that packet, or who spent the work above.
+- **Never logged.** Neither the bridge nor the relay logs a message's text or sender name. The bridge logs which channels it reports.
+- **The sender name inside a real message is still whatever its author typed**, and so is the timestamp. Channel messages aren't signed: anyone can send one under any name and with any time. Whoever shows `sender` and `text` must treat both as text a stranger typed, and order messages by when they were heard (`t`), not by `sent_at`.
+- **While a client holds a lease, nothing here applies to what it gets.** These rules are about what the bridge reports by itself. A lease holder gets every frame the node sends it, as always.
+
+Read from the MeshCore `companion-v1.19.0` source, not yet tried on a radio. One Public-channel packet in the tests (`meshproto/heardmessage_test.go`) was worked out apart from this code, with Python's `hashlib`/`hmac` and `openssl`, following `Utils::encryptThenMAC`; its plaintext verifies against its hash.
 
 ### `relink` (relay → bridge)
 
@@ -548,6 +609,7 @@ MESHCORE_RELAY_TOKEN=smc_…
 
 - The subprotocol name carries the major version. Breaking changes mean `v2` and a new subprotocol name.
 - Additive changes (new optional fields, new message types) keep `v1`. Receivers ignore unknown fields and types.
+- `heard_channels`, the `messages` offer and a record's `advert`, `sender` and `message` are such additions (December 2026). A bridge from before them ignores `heard_channels` and sends records without those fields; a relay from before them never sends `heard_channels`, so a new bridge reads no message for it, and it ignores an advert record's `advert` and `sender`.
 - `hello.protocol` carries the same major version as a sanity check.
 
 ## Design constraint
