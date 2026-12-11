@@ -22,14 +22,14 @@ func heardLines(d control.StatusDoc) []string {
 	const pad = "                 "
 	lines := []string{
 		fmt.Sprintf("  Heard packets: reported to SIERRA (%d so far): how each packet the radio hears travelled, and the adverts", d.HeardSent),
-		pad + "nodes send to announce themselves (key, name, position; sent unencrypted). Never who a direct message",
+		pad + "nodes send to announce themselves, whole (key, timestamp, signature, name, position; sent unencrypted). Never who a direct message",
 		pad + "is from or to. To stop: share_heard = false under [host]",
 	}
 	refused := len(d.RefusedChannels) + d.RefusedMore + d.ChannelsPastLimit
 	switch {
 	case len(d.MessageChannels) > 0:
 		lines = append(lines,
-			"  Channel messages: the text, sender name and timestamp of messages on these public channels are reported too:",
+			"  Channel messages: messages on these public channels are reported too, as sent (sender name, text, timestamp; the raw bytes):",
 			pad+quoted(d.MessageChannels),
 			pad+"SIERRA chose these names. A hashtag channel is read by anyone who knows or can guess its name.",
 			pad+"No other channel's messages and no direct messages are reported. To stop: share_messages = false under [host]")

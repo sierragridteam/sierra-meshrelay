@@ -114,12 +114,16 @@ type Heard struct {
 	// Lost counts packets received in the stretch that aren't in Packets:
 	// the bridge had no room to keep them, or the relay couldn't use them.
 	Lost int
-	// Unverified counts records in Packets that came with a message, an
-	// advert or a sender the relay left out: it didn't check against the
-	// record's hash, was for a channel the relay didn't ask for, or carried
-	// a timestamp that can't be right.
-	Unverified int
-	Packets    []HeardRecord
+	// The relay left out the message, or the advert and sender, that this
+	// many records in Packets came with. Unverified: it didn't check against
+	// the record's hash (or was on the wrong kind of record). Unasked: a
+	// message that checked, of a channel the relay didn't ask the session
+	// for. WrongClock: a message that checked, whose own timestamp is before
+	// 2020 or more than a day ahead of the relay's clock. A sender whose
+	// clock is wrong is common enough on a mesh; for now such a message is
+	// left out all the same, and counted apart so that it shows.
+	Unverified, Unasked, WrongClock int
+	Packets                         []HeardRecord
 }
 
 // Listener hears what nodes send on their own. Both methods are called on
@@ -346,6 +350,8 @@ func (r *Relay) bridgeHeard(s *bridgeSession, data []byte) {
 	}
 	r.m.heardPackets.Add(int64(len(h.Packets)))
 	r.m.heardUnverified.Add(int64(h.Unverified))
+	r.m.heardUnasked.Add(int64(h.Unasked))
+	r.m.heardWrongClock.Add(int64(h.WrongClock))
 	ack(m.Seq)
 }
 
@@ -380,8 +386,13 @@ func heardFrom(m heardMsg, now time.Time, st *heardState, channels []string) (He
 			h.Lost++ // received, but not usable
 			continue
 		}
-		if !verifyHeard(&p, now, channels) {
+		switch verifyHeard(&p, now, channels) {
+		case leftUnverified:
 			h.Unverified++
+		case leftUnasked:
+			h.Unasked++
+		case leftWrongClock:
+			h.WrongClock++
 		}
 		p.At += skew.Milliseconds()
 		h.Packets = append(h.Packets, HeardRecord{HeardPacket: p, Index: i})
@@ -391,8 +402,8 @@ func heardFrom(m heardMsg, now time.Time, st *heardState, channels []string) (He
 
 // verifyHeard checks what a record says of its packet's payload against the
 // record's hash, and leaves out what doesn't check: the relay hands on no
-// message and no advert sender on a bridge's word. It reports whether
-// everything the record came with stayed.
+// message and no advert sender on a bridge's word. It reports why it left
+// something out, if it did.
 //
 // A message stays if it is of a channel text packet, for a channel the relay
 // asked the session for, its plaintext gives the record's hash back
@@ -402,16 +413,20 @@ func heardFrom(m heardMsg, now time.Time, st *heardState, channels []string) (He
 // is of an advert packet, signed by the key it announces, and hashes to the
 // record's (meshproto.VerifyHeardAdvert); Sender is then read from it. A
 // sender with no advert to prove it goes.
-func verifyHeard(p *HeardPacket, now time.Time, channels []string) bool {
-	all := true
+func verifyHeard(p *HeardPacket, now time.Time, channels []string) left {
+	why := leftNothing
 	if msg := p.Message; msg != nil {
 		p.Message = nil
 		m, ok := meshproto.VerifyHeardMessage(msg.Channel, msg.Plain, p.Hash)
-		if ok && p.Kind == meshproto.PayloadGroupText && slices.Contains(channels, msg.Channel) &&
-			channelHash(msg.Channel) == p.Channel && !m.SentAt.Before(minSentAt) && !m.SentAt.After(now.Add(maxSentAhead)) {
+		switch {
+		case !ok, p.Kind != meshproto.PayloadGroupText, channelHash(msg.Channel) != p.Channel:
+			why = leftUnverified
+		case !slices.Contains(channels, msg.Channel):
+			why = leftUnasked
+		case m.SentAt.Before(minSentAt), m.SentAt.After(now.Add(maxSentAhead)):
+			why = leftWrongClock
+		default:
 			p.Message = &m
-		} else {
-			all = false
 		}
 	}
 	if p.Advert != nil || p.Sender != "" {
@@ -419,11 +434,21 @@ func verifyHeard(p *HeardPacket, now time.Time, channels []string) bool {
 		if ok && p.Kind == meshproto.PayloadAdvert {
 			p.Sender = hex.EncodeToString(sender[:])
 		} else {
-			p.Advert, p.Sender, all = nil, "", false
+			p.Advert, p.Sender, why = nil, "", leftUnverified
 		}
 	}
-	return all
+	return why
 }
+
+// left is why verifyHeard left something out of a record.
+type left int
+
+const (
+	leftNothing    left = iota
+	leftUnverified      // it didn't check against the record's hash
+	leftUnasked         // a true message of a channel the relay didn't ask for
+	leftWrongClock      // a true message whose timestamp can't be right
+)
 
 // A message's SentAt is its sender's clock, which the relay can't check. It
 // only refuses what can't be right: a time before MeshCore existed (a clock

@@ -648,6 +648,7 @@ func TestHeardMessageAndSenderAreVerified(t *testing.T) {
 	require.Len(t, got.Packets, 15, "every record is kept")
 	assert.Zero(t, got.Lost)
 	assert.Equal(t, 10, got.Unverified)
+	assert.Zero(t, got.Unasked+got.WrongClock)
 	assert.EqualValues(t, 10, h.relay.Metrics().HeardUnverified)
 
 	require.NotNil(t, got.Packets[0].Message)
@@ -684,7 +685,10 @@ func TestHeardMessageFromABridgeNotAsked(t *testing.T) {
 			eventually(t, 2*time.Second, func() bool { _, n := l.counts(); return n == 1 }, "no heard")
 			require.Len(t, l.heard[0].Packets, 1)
 			assert.Nil(t, l.heard[0].Packets[0].Message)
-			assert.Equal(t, 1, l.heard[0].Unverified)
+			// It was a true message: not asked for, which is not the same as false.
+			assert.Equal(t, 1, l.heard[0].Unasked)
+			assert.Zero(t, l.heard[0].Unverified+l.heard[0].WrongClock)
+			assert.EqualValues(t, 1, h.relay.Metrics().HeardUnasked)
 		})
 	}
 }
@@ -733,7 +737,12 @@ func TestHeardMessageTimesAndCleaning(t *testing.T) {
 	got := l.heard[0]
 	require.Len(t, got.Packets, len(cases), "every record is kept")
 	assert.Zero(t, got.Lost)
-	assert.Equal(t, 6, got.Unverified)
+	assert.Equal(t, 4, got.WrongClock, "true messages from a clock that can't be right")
+	assert.Equal(t, 2, got.Unverified, "nothing to show, and not text")
+	assert.Zero(t, got.Unasked)
+	m := h.relay.Metrics()
+	assert.EqualValues(t, 4, m.HeardWrongClock)
+	assert.EqualValues(t, 2, m.HeardUnverified)
 	for i, c := range cases {
 		m := got.Packets[i].Message
 		if assert.Equal(t, c.kept, m != nil, c.what) && m != nil {

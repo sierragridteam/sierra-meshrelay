@@ -201,11 +201,22 @@ func trimGroupPlain(plain []byte) []byte {
 // the channel hash in front) and takes the firmware's hash of the channel
 // text packet with that payload (Packet::calculatePacketHash: SHA-256 over
 // the payload type and the payload, 8 bytes). If that is the record's hash,
-// the packet with that hash says exactly this, and the sender name, text and
-// timestamp returned are read from plain and from nothing else.
+// plain is taken as what the packet with that hash says, and the sender
+// name, text and timestamp returned are read from plain and from nothing
+// else, cleaned of what a reader can't see (printable). Whoever reads plain
+// for themselves must clean it the same way, or use what this returns.
 //
-// So nobody can pass a message off under the hash of a packet that said
-// something else. What it can't tell is whether the packet was ever on the
+// How strong that is: as strong as the firmware's 8-byte packet hash, which
+// is also all a node goes by to tell a packet it has seen from a new one. To
+// pass other words off under the hash of one given packet takes about 2^64
+// tries; under any one of N packets already heard, about 2^64/N; and whoever
+// writes both texts can find two that share a hash in about 2^32 tries, and
+// send one while a bridge of theirs reports the other. So two records with
+// one hash agree unless someone spent that work, and a consumer that needs
+// more than that compares Plain across the gateways that reported the hash.
+// The relay does not.
+//
+// What it can't tell at any strength is whether the packet was ever on the
 // air: the channel's key is public, so anyone can make a packet, and its
 // hash, for any text under any name. That takes no more than sending it
 // would have.
@@ -297,20 +308,24 @@ const (
 const MaxPacketPayload = 184
 
 // advertSender is the public key an advert announces: false unless the
-// payload is long enough for an advert and its signature is the key's own.
-// That is the firmware's own check before it takes an advert
-// (Mesh::onRecvPacket), done the same way: the app data is what follows the
-// signature, cut to maxAdvertData bytes, and the signature must hold over
-// key, timestamp and that. So an advert the firmware takes names its sender
-// here too, bytes after the app data or not, and one it drops names nobody.
-// Without the check, anyone could have a record name a node that sent nothing.
+// payload is an advert's size and its signature is the key's own over the
+// key, the timestamp and the app data, which is what the firmware checks
+// before it takes an advert (Mesh::onRecvPacket).
+//
+// It is stricter than the firmware in one thing. The firmware cuts app data
+// to maxAdvertData bytes before it checks the signature, so it takes an
+// advert with more bytes after them, bytes no signature covers. Anyone could
+// add such bytes to a node's true advert and so mint any number of packets,
+// each with its own hash, all "by" that node. A payload longer than the
+// fixed part and maxAdvertData bytes of app data therefore names nobody. No
+// advert the firmware sends is that long (Mesh::createAdvert refuses more
+// app data).
 func advertSender(payload []byte) (sender [ed25519.PublicKeySize]byte, ok bool) {
-	if len(payload) < advertFixed || len(payload) > MaxPacketPayload {
+	if len(payload) < advertFixed || len(payload) > advertFixed+maxAdvertData {
 		return sender, false
 	}
 	key, sig := payload[:ed25519.PublicKeySize], payload[ed25519.PublicKeySize+4:advertFixed]
-	app := payload[advertFixed:min(len(payload), advertFixed+maxAdvertData)]
-	signed := slices.Concat(payload[:ed25519.PublicKeySize+4], app)
+	signed := slices.Concat(payload[:ed25519.PublicKeySize+4], payload[advertFixed:])
 	if !ed25519.Verify(key, signed, sig) {
 		return sender, false
 	}
@@ -319,21 +334,26 @@ func advertSender(payload []byte) (sender [ed25519.PublicKeySize]byte, ok bool) 
 
 // VerifyHeardAdvert checks a heard record's advert against the record's
 // packet hash, and returns the public key of the node it announces. payload
-// is the record's advert, the whole payload of the advert packet, and hash
-// the record's hash (16 hex characters).
+// is the record's advert, the whole payload of the advert packet (100 to 132
+// bytes), and hash the record's hash (16 hex characters).
 //
-// Two things must hold: the advert's Ed25519 signature is that key's, over
-// the key, the timestamp and the app data as the firmware cuts it (so only
-// the key's holder made this advert), and the firmware's hash of an advert
-// packet with this payload is the record's (so this advert is the packet the
-// record is of). An advert can be replayed by anyone who heard it; it can't
-// be made by anyone but the node.
+// Two things must hold. The firmware's hash of an advert packet with this
+// payload is the record's: this advert is, as far as an 8-byte hash can say,
+// the packet the record is of. And the advert's Ed25519 signature is that
+// key's, over the key, the timestamp and all of the app data: only the key's
+// holder made this advert, every byte of it. The signature is what the claim
+// rests on, and it is as strong as Ed25519. The hash only ties the advert to
+// the record, with the strength VerifyHeardMessage describes; since every
+// byte of an accepted payload is signed, the only payloads anyone can try
+// under a given hash are adverts the node itself signed.
+//
+// An advert can be replayed by anyone who heard it; it can't be made by
+// anyone but the node.
 func VerifyHeardAdvert(payload []byte, hash string) (sender [ed25519.PublicKeySize]byte, ok bool) {
-	sender, ok = advertSender(payload)
-	if !ok || PacketHash(PayloadAdvert, payload) != hash {
-		return [ed25519.PublicKeySize]byte{}, false
+	if len(payload) > advertFixed+maxAdvertData || PacketHash(PayloadAdvert, payload) != hash { // the cheap check first
+		return sender, false
 	}
-	return sender, true
+	return advertSender(payload)
 }
 
 // AdvertPayload is the payload of the advert a node with this key sends

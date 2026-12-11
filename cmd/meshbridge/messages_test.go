@@ -77,7 +77,7 @@ func TestHeardLines(t *testing.T) {
 	const lease = "While a SIERRA client is using"
 
 	on := text(control.StatusDoc{SharesHeard: true, HeardSent: 12, MessagesAllowed: true, MessageChannels: []string{"Public", "#fire"}})
-	has(t, on, "12 so far", "share_heard = false", "text, sender name and timestamp", `"Public", "#fire"`,
+	has(t, on, "12 so far", "share_heard = false", "as sent (sender name, text, timestamp; the raw bytes)", "key, timestamp, signature, name, position", `"Public", "#fire"`,
 		"SIERRA chose these names", "anyone who knows or can guess its name",
 		"No other channel's messages and no direct messages are reported", "share_messages = false", lease)
 	hasNot(t, on, "never their content", "anyone with a radio", "Not reported, though")

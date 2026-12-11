@@ -326,11 +326,13 @@ func TestAdvertSender(t *testing.T) {
 		}
 	}
 	// The firmware cuts app data to 32 bytes before it checks the signature,
-	// so an advert it takes may have bytes after them. It names its sender too.
+	// so it takes an advert with bytes after them. No signature covers those:
+	// anyone could add them to a node's advert and make a new packet "by" it.
+	// Such a payload names nobody, and the record doesn't carry it.
 	full := AdvertPayload(key, 1765400000, bytes.Repeat([]byte{'n'}, maxAdvertData))
 	for _, extra := range [][]byte{nil, {0}, []byte("trailing bytes")} {
 		p, ok := ParseHeard(rx(8, -90, FloodPacket(PayloadAdvert, append(bytes.Clone(full), extra...))...))
-		if !ok || p.Sender != pub {
+		if want := map[bool]string{true: pub}[len(extra) == 0]; !ok || p.Sender != want || (p.Advert != nil) != (want != "") {
 			t.Errorf("%d bytes after the app data: sender %q", len(extra), p.Sender)
 		}
 	}
@@ -554,14 +556,21 @@ func TestVerifyHeardAdvert(t *testing.T) {
 	if sender, ok := VerifyHeardAdvert(p.Advert, p.Hash); !ok || sender != pub {
 		t.Fatal("a true advert doesn't verify")
 	}
-	// With bytes after the app data, the whole payload is what the hash is of.
-	long := append(AdvertPayload(key, 1765400000, bytes.Repeat([]byte{'n'}, maxAdvertData)), "more"...)
-	p2, _ := ParseHeard(rx(8, -90, FloodPacket(PayloadAdvert, long)...))
-	if sender, ok := VerifyHeardAdvert(p2.Advert, p2.Hash); !ok || sender != pub || !bytes.Equal(p2.Advert, long) {
-		t.Fatal("an advert with bytes after its app data doesn't verify")
+	// The most app data an advert has, every byte of it signed, verifies.
+	most := AdvertPayload(key, 1765400000, bytes.Repeat([]byte{'n'}, maxAdvertData))
+	if sender, ok := VerifyHeardAdvert(most, PacketHash(PayloadAdvert, most)); !ok || sender != pub {
+		t.Fatal("an advert with the most app data doesn't verify")
 	}
-	if _, ok := VerifyHeardAdvert(long[:len(long)-4], p2.Hash); ok {
-		t.Fatal("the signed part alone is not the packet")
+	// Bytes after that are signed by nobody: with them anyone could make
+	// packet after packet out of one true advert. It verifies under no hash.
+	for _, extra := range []string{"\x00", "more", strings.Repeat("x", MaxPacketPayload-len(most))} {
+		long := append(bytes.Clone(most), extra...)
+		if _, ok := VerifyHeardAdvert(long, PacketHash(PayloadAdvert, long)); ok {
+			t.Fatalf("an advert with %d unsigned bytes verified", len(extra))
+		}
+		if _, ok := VerifyHeardAdvert(long, PacketHash(PayloadAdvert, most)); ok {
+			t.Fatalf("an advert with %d unsigned bytes verified under the true advert's hash", len(extra))
+		}
 	}
 
 	// Another node's key in place of the true one: the signature isn't its.

@@ -55,15 +55,16 @@ type Host struct {
 	AutoUpdate bool `toml:"auto_update"`
 	// ShareHeard tells the relay which packets the node's radio hears, when
 	// SIERRA asks: each packet's identifier, type, hop count, path and
-	// signal, and a node's advert as received (its key, name and position,
-	// which it sends in the clear to announce itself).
+	// signal, and a node's advert whole, as received (its key, timestamp,
+	// signature, name and position, which it sends in the clear to announce
+	// itself).
 	// Never who a direct message is from or to, and never any other
 	// packet's content, but for what ShareMessages adds. SIERRA uses it to measure
 	// how well messages get through.
 	ShareHeard bool `toml:"share_heard"`
-	// ShareMessages adds, to those reports, the text, sender name and
-	// timestamp of messages on the public channels SIERRA names: the built-in
-	// Public channel, which anyone with a radio reads, and hashtag channels,
+	// ShareMessages adds, to those reports, messages on the public channels
+	// SIERRA names, as sent (the raw bytes: timestamp, sender name, text):
+	// the built-in Public channel, which anyone with a radio reads, and hashtag channels,
 	// which anyone who knows or can guess the channel's name reads. SIERRA
 	// chooses the names; meshbridge status lists them. Never a private
 	// channel's messages or a direct message. It does nothing without

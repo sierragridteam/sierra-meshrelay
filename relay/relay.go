@@ -91,7 +91,7 @@ type Config struct {
 	// alone, a bridge that knows how already puts an advert and its sender
 	// in the advert's record (HeardPacket.Advert, Sender). The relay checks
 	// both kinds against the record's hash and leaves out what fails, the
-	// record staying (Heard.Unverified, heard_unverified_total).
+	// record staying (Heard.Unverified, Unasked and WrongClock count them).
 	HeardChannels []string
 }
 
@@ -311,13 +311,14 @@ type metrics struct {
 	framesRefused  atomic.Int64 // nodepolicy: either direction
 	pushes         atomic.Int64 // binary responses handed to the listener
 	heardPackets   atomic.Int64 // heard records handed to the listener
-	// heardUnverified counts records handed on without the message, advert
-	// or sender they came with: it didn't check (verifyHeard).
-	heardUnverified atomic.Int64
-	authFailures    atomic.Int64
-	bridgeSessions  atomic.Int64 // total accepted
-	leases          atomic.Int64 // total granted
-	clientConns     atomic.Int64 // currently open client sockets
+	// Records handed on without the message, advert or sender they came
+	// with (verifyHeard): it didn't check; a true message of a channel not
+	// asked for; a true message with a timestamp that can't be right.
+	heardUnverified, heardUnasked, heardWrongClock atomic.Int64
+	authFailures                                   atomic.Int64
+	bridgeSessions                                 atomic.Int64 // total accepted
+	leases                                         atomic.Int64 // total granted
+	clientConns                                    atomic.Int64 // currently open client sockets
 }
 
 // New builds a relay over an open store (the SQLite *Store from OpenStore, or
@@ -867,9 +868,14 @@ type MetricsSnapshot struct {
 	FramesRefused  int64 `json:"frames_refused_total"`
 	Pushes         int64 `json:"pushes_total"`
 	HeardPackets   int64 `json:"heard_packets_total"`
-	// HeardUnverified counts heard records whose message or advert sender
-	// the relay left out because it didn't check against the record's hash.
+	// Heard records whose message or advert sender the relay left out:
+	// HeardUnverified because it didn't check against the record's hash,
+	// HeardUnasked a message of a channel the relay didn't ask that bridge
+	// for, HeardWrongClock a message whose own timestamp is before 2020 or
+	// more than a day ahead.
 	HeardUnverified int64 `json:"heard_unverified_total"`
+	HeardUnasked    int64 `json:"heard_unasked_total"`
+	HeardWrongClock int64 `json:"heard_wrong_clock_total"`
 	AuthFailures    int64 `json:"auth_failures_total"`
 	AuthLockedIPs   int   `json:"auth_locked_ips"`
 }
@@ -881,6 +887,7 @@ func (r *Relay) Metrics() MetricsSnapshot {
 		ClientConns: r.m.clientConns.Load(), FramesToNode: r.m.framesToNode.Load(),
 		FramesFromNode: r.m.framesFromNode.Load(), FramesDropped: r.m.framesDropped.Load(),
 		Pushes: r.m.pushes.Load(), HeardPackets: r.m.heardPackets.Load(), HeardUnverified: r.m.heardUnverified.Load(),
+		HeardUnasked: r.m.heardUnasked.Load(), HeardWrongClock: r.m.heardWrongClock.Load(),
 		FramesRefused: r.m.framesRefused.Load(), AuthFailures: r.m.authFailures.Load(), AuthLockedIPs: r.lockout.locked(r.now()),
 	}
 	r.mu.Lock()
