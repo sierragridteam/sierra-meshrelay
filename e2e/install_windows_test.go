@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -73,11 +74,24 @@ func fakeWindowsRelease(t *testing.T) (dir, asset string) {
 // winTestKey signs test releases; the test binaries trust it.
 var winTestKey = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, ed25519.SeedSize))
 
+// winTestMLDSAKey makes their second signature, which the test binaries
+// require.
+func winTestMLDSAKey(t *testing.T) *mldsa.PrivateKey {
+	t.Helper()
+	key, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), bytes.Repeat([]byte{7}, mldsa.PrivateKeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
 func winBuild(t *testing.T, out, version string) {
 	t.Helper()
+	const pkg = "github.com/sierragridteam/sierra-meshrelay/internal/update"
 	pub := base64.StdEncoding.EncodeToString(winTestKey.Public().(ed25519.PublicKey))
+	mlPub := base64.StdEncoding.EncodeToString(winTestMLDSAKey(t).PublicKey().Bytes())
 	build := exec.Command("go", "build", "-ldflags", "-X main.version="+version+
-		" -X github.com/sierragridteam/sierra-meshrelay/internal/update.extraKey="+pub, "-o", out, "./cmd/meshbridge")
+		" -X "+pkg+".extraKey="+pub+" -X "+pkg+".extraKeyMLDSA="+mlPub, "-o", out, "./cmd/meshbridge")
 	build.Dir = ".."
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if b, err := build.CombinedOutput(); err != nil {
@@ -85,7 +99,7 @@ func winBuild(t *testing.T, out, version string) {
 	}
 }
 
-// writeZip writes a release directory: the zip, SHA256SUMS and its signature.
+// writeZip writes a release directory: the zip, SHA256SUMS and its two signatures.
 func writeZip(t *testing.T, d, asset, exe, version string) {
 	t.Helper()
 	if err := os.MkdirAll(d, 0o755); err != nil {
@@ -110,6 +124,13 @@ func writeZip(t *testing.T, d, asset, exe, version string) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(d, "SHA256SUMS.sig"), []byte(update.Sign(winTestKey, version, sums)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mlSig, err := update.SignMLDSA(winTestMLDSAKey(t), version, sums)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d, update.MLDSASigFile), []byte(mlSig+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 }

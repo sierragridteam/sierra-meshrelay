@@ -8,6 +8,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -28,10 +29,14 @@ import (
 )
 
 // buildBridge builds meshbridge at version, trusting testKey for updates.
-func buildBridge(t *testing.T, out, version string, testKey ed25519.PublicKey) {
+// With mlKey it also requires a release's ML-DSA signature, by that key.
+func buildBridge(t *testing.T, out, version string, testKey ed25519.PublicKey, mlKey ...*mldsa.PublicKey) {
 	t.Helper()
-	ld := "-X main.version=" + version + " -X github.com/sierragridteam/sierra-meshrelay/internal/update.extraKey=" +
-		base64.StdEncoding.EncodeToString(testKey)
+	const pkg = "github.com/sierragridteam/sierra-meshrelay/internal/update"
+	ld := "-X main.version=" + version + " -X " + pkg + ".extraKey=" + base64.StdEncoding.EncodeToString(testKey)
+	for _, k := range mlKey {
+		ld += " -X " + pkg + ".extraKeyMLDSA=" + base64.StdEncoding.EncodeToString(k.Bytes())
+	}
 	build := exec.Command("go", "build", "-ldflags", ld, "-o", out, "./cmd/meshbridge")
 	build.Dir = ".."
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
@@ -40,8 +45,9 @@ func buildBridge(t *testing.T, out, version string, testKey ed25519.PublicKey) {
 	}
 }
 
-// signedRelease serves <srv>/<version>/{asset, SHA256SUMS, SHA256SUMS.sig}.
-func signedRelease(t *testing.T, key ed25519.PrivateKey, version string, binary []byte) *httptest.Server {
+// signedRelease serves <srv>/<version>/{asset, SHA256SUMS, SHA256SUMS.sig}
+// and, with mlKey, SHA256SUMS.mldsa.sig.
+func signedRelease(t *testing.T, key ed25519.PrivateKey, mlKey *mldsa.PrivateKey, version string, binary []byte) *httptest.Server {
 	t.Helper()
 	var tgz bytes.Buffer
 	gz := gzip.NewWriter(&tgz)
@@ -54,6 +60,13 @@ func signedRelease(t *testing.T, key ed25519.PrivateKey, version string, binary 
 	sum := sha256.Sum256(tgz.Bytes())
 	sums := []byte(hex.EncodeToString(sum[:]) + "  " + asset + "\n")
 	files := map[string][]byte{asset: tgz.Bytes(), update.SumsFile: sums, update.SigFile: []byte(update.Sign(key, version, sums))}
+	if mlKey != nil {
+		sig, err := update.SignMLDSA(mlKey, version, sums)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[update.MLDSASigFile] = []byte(sig + "\n")
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, "/"+version+"/") {
 			http.NotFound(w, r)
@@ -90,16 +103,21 @@ func (s *syncBuffer) String() string {
 
 // TestAutoUpdate runs the real binary the way the systemd unit does: the
 // relay offers a signed release, the bridge downloads and verifies it and
-// exits, and apply-update (ExecStartPre) swaps the binary in.
+// exits, and apply-update (ExecStartPre) swaps the binary in. The bridge
+// requires both signatures, ed25519 and ML-DSA.
 func TestAutoUpdate(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(nil)
+	ml, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
 	work := t.TempDir()
 	bin := filepath.Join(work, "meshbridge")
-	buildBridge(t, bin, "v9.9.9", pub)
+	buildBridge(t, bin, "v9.9.9", pub, ml.PublicKey())
 	newBin := filepath.Join(t.TempDir(), "meshbridge")
-	buildBridge(t, newBin, "v9.9.10", pub)
+	buildBridge(t, newBin, "v9.9.10", pub, ml.PublicKey())
 	newBytes, _ := os.ReadFile(newBin)
-	rel := signedRelease(t, priv, "v9.9.10", newBytes)
+	rel := signedRelease(t, priv, ml, "v9.9.10", newBytes)
 
 	lr := startRelay(t, func(c *relay.Config) { c.ReleaseBaseURL = rel.URL })
 	tok := lr.createGateway("cabin")
@@ -148,6 +166,9 @@ func TestAutoUpdate(t *testing.T) {
 	if v, _ := update.Staged(filepath.Dir(cfgPath)); v != "v9.9.10" {
 		t.Fatalf("staged %q:\n%s", v, out)
 	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(cfgPath), update.StageDir, update.MLDSASigFile)); err != nil {
+		t.Fatalf("the ML-DSA signature wasn't staged: %v", err)
+	}
 
 	// systemd's ExecStartPre.
 	if b, err := exec.Command(bin, "apply-update", "-config", cfgPath).CombinedOutput(); err != nil || !strings.Contains(string(b), "installed v9.9.10") {
@@ -177,11 +198,40 @@ func TestAutoUpdate(t *testing.T) {
 func TestAutoUpdateRefusesUnsignedRelease(t *testing.T) {
 	pub, _, _ := ed25519.GenerateKey(nil)
 	_, otherPriv, _ := ed25519.GenerateKey(nil)
-	work := t.TempDir()
-	bin := filepath.Join(work, "meshbridge")
+	bin := filepath.Join(t.TempDir(), "meshbridge")
 	buildBridge(t, bin, "v9.9.9", pub)
-	rel := signedRelease(t, otherPriv, "v9.9.10", []byte("evil"))
+	refusesRelease(t, bin, signedRelease(t, otherPriv, nil, "v9.9.10", []byte("evil")), "signature")
+}
 
+// TestAutoUpdateRequiresMLDSASignature: a bridge with an ML-DSA key built in
+// never stages a release whose ed25519 signature is good but whose ML-DSA
+// signature is missing or by another key.
+func TestAutoUpdateRequiresMLDSASignature(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	ml, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherML, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(t.TempDir(), "meshbridge")
+	buildBridge(t, bin, "v9.9.9", pub, ml.PublicKey())
+	t.Run("missing", func(t *testing.T) {
+		refusesRelease(t, bin, signedRelease(t, priv, nil, "v9.9.10", []byte("evil")), "no ML-DSA signature")
+	})
+	t.Run("another key", func(t *testing.T) {
+		refusesRelease(t, bin, signedRelease(t, priv, otherML, "v9.9.10", []byte("evil")), "ML-DSA signature doesn't verify")
+	})
+}
+
+// refusesRelease runs the bridge at bin as a service, offers it v9.9.10 from
+// rel, and waits for it to refuse the update with why in the reason, at
+// once (not after retrying the download) and without staging anything.
+func refusesRelease(t *testing.T, bin string, rel *httptest.Server, why string) {
+	t.Helper()
+	work := t.TempDir()
 	lr := startRelay(t, func(c *relay.Config) { c.ReleaseBaseURL = rel.URL })
 	tok := lr.createGateway("cabin")
 	node := startNode(t, "Cabin Node")
@@ -208,8 +258,8 @@ func TestAutoUpdateRefusesUnsignedRelease(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if !strings.Contains(out.String(), "signature") {
-		t.Fatalf("refused for the wrong reason:\n%s", out.String())
+	if !strings.Contains(out.String(), why) {
+		t.Fatalf("refused for the wrong reason, want %q:\n%s", why, out.String())
 	}
 	if v, _ := update.Staged(filepath.Dir(cfgPath)); v != "" {
 		t.Fatal("staged an untrusted release")
