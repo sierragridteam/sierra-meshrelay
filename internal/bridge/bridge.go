@@ -59,6 +59,11 @@ type Options struct {
 	// OnUpdate is called (on its own goroutine) when the relay offers a
 	// bridge update. Nil only logs it.
 	OnUpdate func(meshproto.UpdateAvailable)
+
+	// OnRestart is called (on its own goroutine) when the relay asks the
+	// bridge to restart. Nil only logs the request: a bridge that nothing
+	// would start again must not exit.
+	OnRestart func()
 }
 
 func (o *Options) defaults() {

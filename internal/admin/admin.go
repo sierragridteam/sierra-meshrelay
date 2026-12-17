@@ -243,6 +243,13 @@ func (c *Client) Relink(ctx context.Context, gateway string) error {
 	return c.do(ctx, http.MethodPost, "/gateways/"+url.PathEscape(gateway)+"/relink", nil, nil)
 }
 
+// Restart asks a gateway's bridge to exit so that its service starts it
+// again. It ends any session using the node. A bridge older than v0.18.1,
+// or one run by hand, ignores the request.
+func (c *Client) Restart(ctx context.Context, gateway string) error {
+	return c.do(ctx, http.MethodPost, "/gateways/"+url.PathEscape(gateway)+"/restart", nil, nil)
+}
+
 // InstallOneLiner is the Linux install command for a passphrase.
 func InstallOneLiner(passphrase string) string {
 	return `curl -fsSL https://raw.githubusercontent.com/sierragridteam/sierra-meshrelay/main/scripts/install.sh | sh -s -- --passphrase "` +

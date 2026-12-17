@@ -64,6 +64,7 @@ func (r *Relay) ServerOptions() []prefab.ServerOption {
 		prefab.WithJSONHandler("POST "+api+"/gateways/{name}/rotate-token", j(r.admin(r.apiRotateToken))),
 		prefab.WithJSONHandler("POST "+api+"/gateways/{name}/accept-pubkey", j(r.admin(r.apiAcceptPubkey))),
 		prefab.WithJSONHandler("POST "+api+"/gateways/{name}/relink", j(r.admin(r.apiRelink))),
+		prefab.WithJSONHandler("POST "+api+"/gateways/{name}/restart", j(r.admin(r.apiRestart))),
 		prefab.WithJSONHandler("GET "+api+"/gateways/{name}/repeaters/nearby", j(r.admin(r.apiNearbyRepeaters))),
 		prefab.WithJSONHandler("GET "+api+"/clients", j(r.admin(r.apiListClients))),
 		prefab.WithJSONHandler("POST "+api+"/clients", j(r.admin(r.apiCreateClient))),
@@ -554,6 +555,25 @@ func (r *Relay) apiRelink(req *http.Request, who *ClientRecord) (any, error) {
 		return nil, conflict("the gateway's bridge is not connected")
 	}
 	r.event(rec.Name, "relink", who.Name)
+	return map[string]any{"sent": true}, nil
+}
+
+// apiRestart asks a gateway's bridge to exit so its service starts it again.
+// The relay can't tell whether the bridge will: one older than the message,
+// or one run by hand, ignores it.
+func (r *Relay) apiRestart(req *http.Request, who *ClientRecord) (any, error) {
+	rec, err := r.store.Gateway(req.PathValue("name"))
+	if err != nil {
+		return nil, storeErr(err, "unknown gateway")
+	}
+	r.mu.Lock()
+	g := r.gws[rec.Name]
+	sent := g != nil && g.bridge != nil && g.bridge.conn.sendJSON(typeOnlyMsg{Type: "restart"})
+	r.mu.Unlock()
+	if !sent {
+		return nil, conflict("the gateway's bridge is not connected")
+	}
+	r.event(rec.Name, "restart", who.Name)
 	return map[string]any{"sent": true}, nil
 }
 

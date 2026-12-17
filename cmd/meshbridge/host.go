@@ -499,3 +499,38 @@ func cmdUninstall(args []string) error {
 	fmt.Println("delete it too if this computer is leaving SIERRA.")
 	return nil
 }
+
+// How a requested restart went, as far as the relay can tell.
+const (
+	restartDone    = iota // went offline and came back
+	restartNotSeen        // never went offline: the bridge ignored the request
+	restartNotBack        // went offline and is still offline
+)
+
+// waitForRestart polls whether a bridge is online every interval after it
+// was asked to restart. A bridge that is still online after dropBy didn't
+// restart (its service takes seconds to start it again, so the gap can't be
+// missed at this interval); one that went offline is waited for until
+// timeout.
+func waitForRestart(interval, dropBy, timeout time.Duration, online func() (bool, error)) (int, error) {
+	start := time.Now()
+	dropped := false
+	for {
+		time.Sleep(interval)
+		on, err := online()
+		if err != nil {
+			return 0, err
+		}
+		switch {
+		case !on:
+			dropped = true
+		case dropped:
+			return restartDone, nil
+		case time.Since(start) > dropBy:
+			return restartNotSeen, nil
+		}
+		if time.Since(start) > timeout {
+			return restartNotBack, nil
+		}
+	}
+}

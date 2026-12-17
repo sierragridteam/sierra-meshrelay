@@ -232,6 +232,44 @@ func TestRelink(t *testing.T) {
 	h.waitFor("node reconnected", func(st bridge.Status) bool { return st.Node.State == meshproto.NodeConnected })
 }
 
+// A restart request reaches OnRestart; without one (a bridge run by hand)
+// the bridge logs it and keeps running.
+func TestRestartRequest(t *testing.T) {
+	asked := make(chan struct{}, 1)
+	h := start(t, setup{tune: func(o *bridge.Options) { o.OnRestart = func() { asked <- struct{}{} } }})
+	s := h.session()
+	expectNode(t, s, meshproto.NodeConnected)
+	if err := s.Send(meshproto.Restart{Type: meshproto.TypeRestart}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-asked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnRestart wasn't called")
+	}
+}
+
+func TestRestartRequestIgnoredWhenNotAService(t *testing.T) {
+	h := start(t, setup{})
+	s := h.session()
+	expectNode(t, s, meshproto.NodeConnected)
+	if err := s.Send(meshproto.Restart{Type: meshproto.TypeRestart}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(h.logs.String(), "ignoring it") && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !strings.Contains(h.logs.String(), "ignoring it") {
+		t.Fatalf("no log line about the ignored restart:\n%s", h.logs.String())
+	}
+	select {
+	case <-h.done:
+		t.Fatal("the bridge stopped")
+	default:
+	}
+}
+
 func TestNodeDropRelayStays(t *testing.T) {
 	h := start(t, setup{})
 	s := h.session()

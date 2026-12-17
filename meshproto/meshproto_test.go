@@ -20,6 +20,7 @@ var messageTypes = map[string]any{
 	TypeAttach:          Attach{},
 	TypeDetach:          Detach{},
 	TypeRelink:          Relink{},
+	TypeRestart:         Restart{},
 	TypeUpdateAvailable: UpdateAvailable{},
 	TypeError:           Error{},
 	TypeLease:           Lease{},

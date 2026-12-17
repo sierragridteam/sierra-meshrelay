@@ -160,6 +160,10 @@ func runBridge(ctx context.Context, path string, logJSON bool, controlAddr strin
 	}
 	log.Info("meshbridge starting", "version", version, "gateway", cfg.Gateway, "relay", cfg.Relay, "node", detail)
 	reportApplied(dir, log)
+	// Cancelling this context ends the bridge. As a service it is then
+	// started again (systemd's Restart=always, the Windows service's
+	// recovery settings): that is how an update is applied on Linux and how
+	// the relay's restart request is carried out.
 	ctx, stopForUpdate := context.WithCancel(ctx)
 	defer stopForUpdate()
 	upd := &autoUpdater{dir: dir, log: log, managed: managed && cfg.Host.AutoUpdate,
@@ -167,6 +171,7 @@ func runBridge(ctx context.Context, path string, logJSON bool, controlAddr strin
 	b := bridge.New(bridge.Options{
 		Config: cfg, Opener: opener, Log: log, Version: version,
 		LinkKind: meshproto.LinkTCP, LinkDetail: detail, State: st, Diag: diag, OnUpdate: upd.offer,
+		OnRestart: restartFunc(managed, stopForUpdate),
 	})
 	upd.bridge = b
 	if controlAddr != "off" {
@@ -322,4 +327,14 @@ func cmdConnect(args []string) error {
 func portOf(a net.Addr) string {
 	_, p, _ := net.SplitHostPort(a.String())
 	return p
+}
+
+// restartFunc is what the bridge does when the relay asks it to restart:
+// exit, if a service manager will start it again; nothing (nil) when it is
+// run by hand, where exiting would just leave the gateway offline.
+func restartFunc(managed bool, exit func()) func() {
+	if !managed {
+		return nil
+	}
+	return exit
 }
