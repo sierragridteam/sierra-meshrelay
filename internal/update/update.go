@@ -8,6 +8,13 @@
 // relay (which only says which version to install) can push code a bridge
 // will run.
 //
+// A build that also has an ML-DSA-65 (FIPS 204) key built in requires a
+// second signature as well, over the same message, published as
+// SHA256SUMS.mldsa.sig (base64): both must verify, so forging a release
+// takes breaking ed25519 and ML-DSA. A build without an ML-DSA key never
+// asks for that file, which is why releases can carry it before every
+// bridge knows about it.
+//
 // Updating has two halves, because the running bridge can't replace its own
 // binary (systemd's sandbox and the Windows service account both keep it
 // read-only, on purpose):
@@ -26,6 +33,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -50,7 +58,19 @@ const releaseKey = "NEx/iDcd5IM0UvKFJUc8BM0n4N1LzmU2RZ3TM0SdLPE="
 // -ldflags "-X github.com/sierragridteam/sierra-meshrelay/internal/update.extraKey=…".
 var extraKey string
 
-// TrustedKeys are the keys a release signature may verify against.
+// releaseKeyMLDSA is the ML-DSA-65 release signing key's public half
+// (base64 of its 1952-byte encoding, from "signrelease keygen-mldsa").
+//
+// It is empty until the key exists. From the first build that has it, a
+// bridge refuses every release without a valid ML-DSA signature: see
+// "Release signing" in the README before setting or changing it.
+const releaseKeyMLDSA = ""
+
+// extraKeyMLDSA adds a trusted ML-DSA-65 key at build time, for tests only:
+// -ldflags "-X github.com/sierragridteam/sierra-meshrelay/internal/update.extraKeyMLDSA=…".
+var extraKeyMLDSA string
+
+// TrustedKeys are the ed25519 keys a release signature may verify against.
 func TrustedKeys() []ed25519.PublicKey {
 	var out []ed25519.PublicKey
 	for _, k := range []string{releaseKey, extraKey} {
@@ -61,14 +81,89 @@ func TrustedKeys() []ed25519.PublicKey {
 	return out
 }
 
+// TrustedMLDSAKeys are the ML-DSA-65 keys a release's second signature may
+// verify against: none in a build that requires only ed25519. A key that is
+// set but doesn't parse is an error, not a missing key, so that a damaged
+// constant can't quietly turn the requirement off.
+func TrustedMLDSAKeys() ([]*mldsa.PublicKey, error) {
+	return parseMLDSAKeys(releaseKeyMLDSA, extraKeyMLDSA)
+}
+
+func parseMLDSAKeys(encoded ...string) ([]*mldsa.PublicKey, error) {
+	var out []*mldsa.PublicKey
+	for _, k := range encoded {
+		if k == "" {
+			continue
+		}
+		pk, err := ParseMLDSAPublicKey(k)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, pk)
+	}
+	return out, nil
+}
+
+// ParseMLDSAPublicKey decodes a base64 ML-DSA-65 public key.
+func ParseMLDSAPublicKey(encoded string) (*mldsa.PublicKey, error) {
+	b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
+	if err != nil {
+		return nil, errors.New("the ML-DSA release key isn't base64")
+	}
+	pk, err := mldsa.NewPublicKey(mldsa.MLDSA65(), b)
+	if err != nil {
+		return nil, fmt.Errorf("the ML-DSA release key isn't an ML-DSA-65 public key: %w", err)
+	}
+	return pk, nil
+}
+
+// Keys are the keys a release must verify against: one of Ed25519, and,
+// when MLDSA isn't empty, one of MLDSA as well.
+type Keys struct {
+	Ed25519 []ed25519.PublicKey
+	MLDSA   []*mldsa.PublicKey
+}
+
+// Trusted returns the keys built into this binary.
+func Trusted() (*Keys, error) {
+	ml, err := TrustedMLDSAKeys()
+	if err != nil {
+		return nil, err
+	}
+	return &Keys{Ed25519: TrustedKeys(), MLDSA: ml}, nil
+}
+
+// orTrusted returns k, or the built-in keys if k is nil.
+func (k *Keys) orTrusted() (*Keys, error) {
+	if k == nil {
+		var err error
+		if k, err = Trusted(); err != nil {
+			return nil, err
+		}
+	}
+	if len(k.Ed25519) == 0 {
+		return nil, errors.New("this build has no release signing key")
+	}
+	return k, nil
+}
+
+// RequiresMLDSA reports whether a release needs an ML-DSA signature too.
+func (k *Keys) RequiresMLDSA() bool { return len(k.MLDSA) > 0 }
+
 // Files in a release and in the staging directory.
 const (
-	SumsFile    = "SHA256SUMS"
-	SigFile     = "SHA256SUMS.sig"
-	versionFile = "version"
-	readyFile   = "ready"
-	StageDir    = "update"
+	SumsFile     = "SHA256SUMS"
+	SigFile      = "SHA256SUMS.sig"
+	MLDSASigFile = "SHA256SUMS.mldsa.sig"
+	versionFile  = "version"
+	readyFile    = "ready"
+	StageDir     = "update"
 )
+
+// mldsaContext is the FIPS 204 context string of a release's ML-DSA
+// signature. It keeps the signature from standing in for one this key made
+// for any other purpose. Changing it invalidates every signature.
+const mldsaContext = "meshbridge-release-mldsa65-v1"
 
 // signedMessage is what a release signature covers.
 func signedMessage(version string, sums []byte) []byte {
@@ -93,6 +188,53 @@ func Verify(keys []ed25519.PublicKey, version string, sums []byte, sig string) e
 		}
 	}
 	return errors.New("release signature doesn't verify against a trusted key")
+}
+
+// SignMLDSA makes a release's second signature: ML-DSA-65 over the same
+// message Sign covers, under mldsaContext.
+func SignMLDSA(key *mldsa.PrivateKey, version string, sums []byte) (string, error) {
+	if key.PublicKey().Parameters() != mldsa.MLDSA65() {
+		return "", errors.New("the ML-DSA release key must be ML-DSA-65")
+	}
+	sig, err := key.Sign(nil, signedMessage(version, sums), &mldsa.Options{Context: mldsaContext})
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(sig), nil
+}
+
+// VerifyMLDSA checks a release's ML-DSA signature against keys.
+func VerifyMLDSA(keys []*mldsa.PublicKey, version string, sums []byte, sig string) error {
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(sig))
+	if err != nil {
+		return errors.New("release ML-DSA signature isn't base64")
+	}
+	if len(raw) != mldsa.MLDSA65SignatureSize {
+		return errors.New("release ML-DSA signature isn't an ML-DSA-65 signature")
+	}
+	msg := signedMessage(version, sums)
+	for _, k := range keys {
+		if mldsa.Verify(k, msg, raw, &mldsa.Options{Context: mldsaContext}) == nil {
+			return nil
+		}
+	}
+	return errors.New("release ML-DSA signature doesn't verify against a trusted key")
+}
+
+// Verify checks a release's signatures: sig (SHA256SUMS.sig) always, and
+// mldsaSig (SHA256SUMS.mldsa.sig) too when k has ML-DSA keys. Without them
+// mldsaSig is ignored.
+func (k *Keys) Verify(version string, sums []byte, sig, mldsaSig string) error {
+	if err := Verify(k.Ed25519, version, sums, sig); err != nil {
+		return err
+	}
+	if !k.RequiresMLDSA() {
+		return nil
+	}
+	if strings.TrimSpace(mldsaSig) == "" {
+		return errors.New("release has no ML-DSA signature (" + MLDSASigFile + "), which this build requires")
+	}
+	return VerifyMLDSA(k.MLDSA, version, sums, mldsaSig)
 }
 
 // AssetName is this build's release archive name.
@@ -179,10 +321,13 @@ func sumFor(sums []byte, asset string) (string, bool) {
 type Stager struct {
 	Dir  string // the config directory
 	HTTP *http.Client
-	Keys []ed25519.PublicKey // default TrustedKeys()
+	Keys *Keys // default Trusted()
 }
 
 const maxDownload = 64 << 20
+
+// errNotFound is a download the server says isn't there (HTTP 404).
+var errNotFound = errors.New("not found")
 
 func (s *Stager) get(ctx context.Context, url string) ([]byte, error) {
 	hc := s.HTTP
@@ -198,6 +343,9 @@ func (s *Stager) get(ctx context.Context, url string) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("GET %s: HTTP %d: %w", url, resp.StatusCode, errNotFound)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GET %s: HTTP %d", url, resp.StatusCode)
 	}
@@ -211,12 +359,9 @@ func (s *Stager) get(ctx context.Context, url string) ([]byte, error) {
 // Stage downloads version from baseURL (the release's download directory),
 // verifies it and leaves it in dir/update, replacing anything staged before.
 func (s *Stager) Stage(ctx context.Context, baseURL, version string) error {
-	keys := s.Keys
-	if keys == nil {
-		keys = TrustedKeys()
-	}
-	if len(keys) == 0 {
-		return errors.New("this build has no release signing key")
+	keys, err := s.Keys.orTrusted()
+	if err != nil {
+		return err
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
 	sums, err := s.get(ctx, baseURL+"/"+SumsFile)
@@ -227,7 +372,18 @@ func (s *Stager) Stage(ctx context.Context, baseURL, version string) error {
 	if err != nil {
 		return err
 	}
-	if err := Verify(keys, version, sums, string(sig)); err != nil {
+	// A build with no ML-DSA key doesn't ask for the second signature.
+	var mldsaSig []byte
+	if keys.RequiresMLDSA() {
+		mldsaSig, err = s.get(ctx, baseURL+"/"+MLDSASigFile)
+		if errors.Is(err, errNotFound) {
+			return fmt.Errorf("release %s has no ML-DSA signature (%s), which this build requires", version, MLDSASigFile)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := keys.Verify(version, sums, string(sig), string(mldsaSig)); err != nil {
 		return err
 	}
 	asset := AssetName()
@@ -247,7 +403,11 @@ func (s *Stager) Stage(ctx context.Context, baseURL, version string) error {
 	if err := os.MkdirAll(tmp, 0o700); err != nil {
 		return err
 	}
-	for name, data := range map[string][]byte{SumsFile: sums, SigFile: sig, asset: archive, versionFile: []byte(version)} {
+	staged := map[string][]byte{SumsFile: sums, SigFile: sig, asset: archive, versionFile: []byte(version)}
+	if keys.RequiresMLDSA() {
+		staged[MLDSASigFile] = mldsaSig
+	}
+	for name, data := range staged {
 		if err := os.WriteFile(filepath.Join(tmp, name), data, 0o600); err != nil {
 			return err
 		}
@@ -278,18 +438,19 @@ func Discard(dir string) error { return os.RemoveAll(filepath.Join(dir, StageDir
 // Apply verifies the update staged in dir and installs its binary at
 // binary, if it is newer than current. It always removes the staged files,
 // so a bad update isn't retried forever. It returns the installed version,
-// or "" if there was nothing (newer) to apply.
-func Apply(dir, binary, current string, keys []ed25519.PublicKey) (string, error) {
+// or "" if there was nothing (newer) to apply. A nil keys means Trusted().
+func Apply(dir, binary, current string, keys *Keys) (string, error) {
 	version, _ := Staged(dir)
 	if version == "" {
 		return "", nil
 	}
 	defer Discard(dir) //nolint:errcheck // best effort
-	if keys == nil {
-		keys = TrustedKeys()
-	}
 	if !Newer(version, current) {
 		return "", nil
+	}
+	keys, err := keys.orTrusted()
+	if err != nil {
+		return "", err
 	}
 	stage := filepath.Join(dir, StageDir)
 	sums, err := os.ReadFile(filepath.Join(stage, SumsFile))
@@ -300,7 +461,17 @@ func Apply(dir, binary, current string, keys []ed25519.PublicKey) (string, error
 	if err != nil {
 		return "", err
 	}
-	if err := Verify(keys, version, sums, string(sig)); err != nil {
+	var mldsaSig []byte
+	if keys.RequiresMLDSA() {
+		mldsaSig, err = os.ReadFile(filepath.Join(stage, MLDSASigFile))
+		if errors.Is(err, os.ErrNotExist) {
+			return "", errors.New("staged release has no ML-DSA signature (" + MLDSASigFile + "), which this build requires")
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	if err := keys.Verify(version, sums, string(sig), string(mldsaSig)); err != nil {
 		return "", err
 	}
 	asset := AssetName()
