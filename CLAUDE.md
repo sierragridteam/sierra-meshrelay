@@ -14,6 +14,8 @@ This repo is public. Before pushing, check that nothing secret or private is sta
 
 Releases are signed in CI (`cmd/signrelease`, secret `MESHBRIDGE_RELEASE_SIGNING_KEY`) and bridges auto-update only to releases that verify against the public key in `internal/update`. The private key's only local copy is `.secrets/` (gitignored): never commit, print or log it. Changing the key means shipping a release, signed with the old key, that trusts the new one.
 
+A second, post-quantum signature (ML-DSA-65, secret `MESHBRIDGE_RELEASE_SIGNING_KEY_MLDSA`, asset `SHA256SUMS.mldsa.sig`) is required by any build whose `releaseKeyMLDSA` constant is set; it is empty until the owner makes the key. The same rules apply to its seed. Don't set, change or empty that constant, and don't generate the key, unless the owner asks: a bridge that has the key built in refuses every release without a valid ML-DSA signature (README, "Release signing"). Never change the format or content of `SHA256SUMS.sig`: bridges in the field check it.
+
 ## Changes that touch the relay
 
 The relay library is deployed by `sierragridteam/sierra-data` (`cmd/mesh-relay`), which deploys from its `main`. Ship a relay change by tagging a release here, then bumping `github.com/sierragridteam/sierra-meshrelay` in sierra-data through a pull request. Never push to sierra-data's `main`.

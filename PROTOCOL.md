@@ -311,6 +311,8 @@ The bridge closes and reopens its connection to the node, then re-runs the ident
 
 The relay offers the release an admin chose (`PUT /bridge-update`) to each bridge running something else, when it connects and when the choice changes. `url` is the release's download directory. The relay doesn't vouch for it: the bridge downloads `SHA256SUMS` and `SHA256SUMS.sig` from there and installs only if the signature verifies against a release key built into the bridge, and the archive for its platform matches. The signature is ed25519 over `meshbridge release <version>\n` followed by `SHA256SUMS`, base64. `sha256` and `sig` are unused (empty).
 
+A bridge with an ML-DSA release key built in also downloads `SHA256SUMS.mldsa.sig` and requires both signatures: it is ML-DSA-65 (FIPS 204) over the same message, with the context string `meshbridge-release-mldsa65-v1`, base64. A release without it, or with one that doesn't verify, is refused. A bridge with no ML-DSA key built in (every version before the key was added) never requests that file and ignores it.
+
 meshbridge installs only newer versions, only as an installed service, and only while no client is attached. A bridge may ignore the message (`host.auto_update = false`, or a bridge run by hand), and older bridges just log it.
 
 ### `log` (bridge → relay, optional)
