@@ -370,17 +370,25 @@ Ed25519 could be forged by a large quantum computer, and the key built into a br
 
 #### Turning ML-DSA on (once, by the repo owner)
 
-1. On a trusted machine, run `go run ./cmd/signrelease keygen-mldsa`. It prints a seed and a public key, and writes no files.
-2. Put the seed in the repository's Actions secret `MESHBRIDGE_RELEASE_SIGNING_KEY_MLDSA`.
-3. Keep an offline backup of the seed, next to the Ed25519 seed's. Don't commit it, paste it into a chat or leave it in shell history.
-4. Set `releaseKeyMLDSA` in `internal/update/update.go` to the public key, run `make test`, and merge that commit.
-5. Tag a release. Check the workflow run has no "No post-quantum release signature" warning and the release has `SHA256SUMS.mldsa.sig`, then offer it to one gateway first (`meshbridge admin update-bridges vX.Y.Z -gateway …`).
+The backup comes first and is checked before anything depends on the key, because an Actions secret can't be read back: once the seed is in the secret, the backup is the only copy anyone can ever read again, and a release signed in CI doesn't prove the backup is right.
 
-Do steps 2 and 4 together: with only one of them done the sign step fails, and no release goes out.
+1. On a trusted machine, run `go run ./cmd/signrelease keygen-mldsa`. It prints a seed, a public key and the public key's fingerprint, and writes no files. Keep the terminal open; don't paste the seed into a chat, a file in a synced folder or a command line.
+2. Make the offline backup of the seed, next to the Ed25519 seed's.
+3. Check the backup, reading the seed back from the backup itself and not from the terminal: run `go run ./cmd/signrelease pubkey-mldsa` and give it the seed on stdin (type or paste it, then Ctrl-D). It prints the public key and fingerprint derived from that seed. They must be the ones step 1 printed. If they aren't, the backup is wrong: fix it, or start again from step 1. Nothing depends on the key yet.
+4. Put the seed in the repository's Actions secret `MESHBRIDGE_RELEASE_SIGNING_KEY_MLDSA`, copied from the backup you just checked.
+5. Set `releaseKeyMLDSA` in `internal/update/update.go` to the public key, run `make test`, and merge that commit.
+6. Tag a release. Check the workflow run has no "No post-quantum release signature" warning and the release has `SHA256SUMS.mldsa.sig`: `signrelease` only writes it after checking the secret is the seed of the committed key, so this also shows step 4 went right. Then offer the release to one gateway first (`meshbridge admin update-bridges vX.Y.Z -gateway …`).
 
-**This is one-way.** Once a bridge runs a build with the ML-DSA key built in, it refuses every later release that lacks a valid ML-DSA signature by that key. Losing the ML-DSA seed strands those bridges, just as losing the Ed25519 seed would: they can only be updated by hand, by running the installer again on each machine. Emptying the constant again doesn't help them, because they would refuse that release too. For the same reason, changing either key means first shipping a release, signed with the current keys, that trusts the new one.
+`pubkey-mldsa` takes the seed from stdin, or from `$MESHBRIDGE_RELEASE_SIGNING_KEY_MLDSA` if that is set, never as an argument. After step 5 it also says whether the seed is the one for the key built into meshbridge, and fails if it isn't, which is how to re-check the backup later.
 
-The first release with the key is still accepted by older bridges on its Ed25519 signature alone; the second lock holds from the release after, on each bridge that has installed it.
+Steps 4 and 5 go together: with only one of them done the sign step fails, and no release goes out.
+
+**This is one-way.** Once a bridge runs a build with the ML-DSA key built in, it refuses every later release that lacks a valid ML-DSA signature by that key. Losing the ML-DSA seed strands those bridges, just as losing the Ed25519 seed would: auto-update can never reach them again, and each has to be reinstalled by hand. Emptying the constant again doesn't help them, because they would refuse that release too. For the same reason, changing either key means first shipping a release, signed with the current keys, that trusts the new one.
+
+#### What the second signature doesn't cover
+
+- **Bridges that haven't installed a build with the ML-DSA key.** Such a bridge accepts any release with a valid Ed25519 signature, with or without an ML-DSA one, for as long as it stays on such a build. That is every bridge until it installs the first release that has the key, and indefinitely for one that never updates: `auto_update = false`, a bridge run by hand rather than as a service, one that is offline, or one the relay hasn't offered the release to. Someone who could forge Ed25519 signatures could keep such a bridge off ML-DSA for good by getting it to install a forged build with no ML-DSA key. The second lock holds on a bridge only from the moment it runs a build with the key.
+- **The install scripts.** `scripts/install.sh` and `scripts/install.ps1` download the archive and `SHA256SUMS` from the same GitHub release, over HTTPS (the default; `--base-url` / `-BaseUrl` can point them elsewhere), and install the archive if its SHA-256 is the one listed. They download neither `SHA256SUMS.sig` nor `SHA256SUMS.mldsa.sig` and verify no signature, and the scripts themselves are fetched over HTTPS from this repository's `main`. A first install, and a reinstall by hand (including the way out for a stranded bridge above), therefore rests on TLS and on GitHub serving what was published, not on either release key. Only auto-update checks the signatures.
 
 ## Docs
 
