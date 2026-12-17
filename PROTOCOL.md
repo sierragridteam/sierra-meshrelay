@@ -310,9 +310,9 @@ The bridge closes and reopens its connection to the node, then re-runs the ident
 { "type": "restart" }
 ```
 
-Sent when an admin asks for it (`POST /gateways/{name}/restart`, `meshbridge admin restart`). A bridge installed as a service exits, and its service manager starts it again within seconds (systemd `Restart=always`; the Windows service's recovery settings). It comes back with a new `hello`, having forgotten anything it kept only in memory. Any client session ends.
+Sent when an admin asks for it (`POST /gateways/{name}/restart`, `meshbridge admin restart`). A bridge installed as a service exits, and its service manager starts it again: systemd after 5 seconds (`Restart=always`); Windows after 5 seconds, then 15, then 60 for each further restart within a day (the service's recovery settings, which count every restart as a failure). It comes back with a new `hello`, having forgotten anything it kept only in memory. Any client session ends.
 
-A bridge run by hand logs the request and keeps running, because nothing would start it again. Bridges before v0.18.1 ignore the message, as they do any unknown type. The relay gets no reply either way: the bridge going offline and reconnecting is the sign that it restarted.
+A bridge not started by that service (run by hand, or by a systemd unit from before v0.7.0 that lacks `run -service`) logs the request and keeps running, because nothing is known to start it again. Bridges before v0.18.1 ignore the message, as they do any unknown type. The relay gets no reply either way: the bridge going offline and reconnecting is the sign that it restarted.
 
 ### `update_available` (relay → bridge, optional)
 

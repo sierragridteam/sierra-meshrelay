@@ -85,7 +85,7 @@ func cmdAdmin(args []string) (err error) {
 	days := fs.Float64("days", 7, "invite: days until it expires (max 30)")
 	node := fs.String("node", "", "invite: only redeemable by the node with this pubkey")
 	note := fs.String("note", "", "invite, access grant, client add: a note for admins")
-	yes := fs.Bool("yes", false, "remove, reconnect, accept-node, repeater add, access/client remove: don't ask for confirmation")
+	yes := fs.Bool("yes", false, "remove, reconnect, restart, accept-node, repeater add, access/client remove: don't ask for confirmation")
 	expires := fs.String("expires", "", "access grant, client add: days until the token expires, like 90d (default: 180d for access, never for admin)")
 	role := fs.String("role", "", "client set: the new role (admin)")
 	lines := fs.Int("n", 50, "logs: how many lines")
@@ -409,7 +409,7 @@ func cmdAdmin(args []string) (err error) {
 			return err
 		}
 		fmt.Printf("Asked %s's bridge to restart…\n", name)
-		restarted, err := waitForRestart(time.Second, 20*time.Second, 90*time.Second, func() (bool, error) {
+		restarted, err := waitForRestart(time.Second, 20*time.Second, 2*time.Minute, func() (bool, error) {
 			g, err := findGateway(ctx, c, name)
 			return g.Online, err
 		})
@@ -420,8 +420,9 @@ func cmdAdmin(args []string) (err error) {
 		case restartDone:
 			fmt.Printf("%s's bridge restarted and is connected again.\n", name)
 		case restartNotSeen:
-			fmt.Printf("%s's bridge stayed connected, so it didn't restart. A bridge older than v0.18.1, or one run by hand\n"+
-				"rather than as a service, ignores the request (versions: meshbridge admin gateways). Its host can restart it.\n", name)
+			fmt.Printf("%s's bridge stayed connected, so it didn't restart. A bridge older than v0.18.1, or one not started by\n"+
+				"the service \"meshbridge install\" sets up, ignores the request (versions: meshbridge admin gateways).\n"+
+				"Its host can restart it.\n", name)
 		case restartNotBack:
 			fmt.Printf("%s's bridge went offline and hasn't come back yet. Check: meshbridge admin gateways\n", name)
 		}

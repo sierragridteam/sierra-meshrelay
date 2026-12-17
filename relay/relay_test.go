@@ -730,7 +730,9 @@ func TestAskBridgeToRestart(t *testing.T) {
 	code, _ = h.api("POST", "/gateways/gw-a/restart", "", nil)
 	assert.Equal(t, http.StatusUnauthorized, code)
 	code, _ = h.api("POST", "/gateways/gw-a/restart", tok, nil)
-	assert.NotEqual(t, http.StatusOK, code)
+	assert.Equal(t, http.StatusUnauthorized, code, "the bridge's own token")
+	code, _ = h.api("POST", "/gateways/gw-a/restart", h.hostToken("gw-a", "x"), nil)
+	assert.Equal(t, http.StatusForbidden, code, "a host token for that gateway")
 
 	code, _ = h.api("POST", "/gateways/gw-a/restart", h.admin, nil)
 	assert.Equal(t, http.StatusOK, code)

@@ -265,3 +265,74 @@ func refusesRelease(t *testing.T, bin string, rel *httptest.Server, why string) 
 		t.Fatal("staged an untrusted release")
 	}
 }
+
+// TestRemoteRestart runs the real binary: as a service it exits cleanly when
+// an admin asks for a restart (the service manager starts it again); run by
+// hand it logs the request and stays connected.
+func TestRemoteRestart(t *testing.T) {
+	pub, _, _ := ed25519.GenerateKey(nil)
+	work := t.TempDir()
+	bin := filepath.Join(work, "meshbridge")
+	buildBridge(t, bin, "v9.9.9", pub)
+	lr := startRelay(t)
+	ac := adminClient(lr)
+	ctx := context.Background()
+
+	start := func(gateway string, args ...string) (*exec.Cmd, *syncBuffer) {
+		tok := lr.createGateway(gateway)
+		node := startNode(t, gateway+" node")
+		cfg := config.Default()
+		cfg.Gateway, cfg.Relay, cfg.Token = gateway, lr.wsBase(), tok
+		cfg.Node.TCPHost, cfg.Node.TCPPort = "127.0.0.1", node.Addr().Port
+		cfgPath := filepath.Join(work, gateway, "meshbridge.toml")
+		if err := config.Save(cfgPath, cfg); err != nil {
+			t.Fatal(err)
+		}
+		out := &syncBuffer{}
+		cmd := exec.Command(bin, append([]string{"run", "-control", "off", "-config", cfgPath}, args...)...)
+		cmd.Stdout, cmd.Stderr = out, out
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+		lr.waitGateway(gateway, "online", connected)
+		return cmd, out
+	}
+
+	svcCmd, svcOut := start("service", "-service")
+	_, handOut := start("byhand")
+
+	if err := ac.Restart(ctx, "byhand"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ac.Restart(ctx, "service"); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- svcCmd.Wait() }()
+	select {
+	case err := <-exited:
+		if err != nil {
+			t.Fatalf("the service's bridge exited with %v:\n%s", err, svcOut)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatalf("the service's bridge didn't exit:\n%s", svcOut)
+	}
+	if !strings.Contains(svcOut.String(), "restart requested by the relay") {
+		t.Fatalf("no restart line in the service's log:\n%s", svcOut)
+	}
+
+	deadline := time.Now().Add(20 * time.Second)
+	for !strings.Contains(handOut.String(), "ignoring it") {
+		if time.Now().After(deadline) {
+			t.Fatalf("the bridge run by hand didn't log the ignored request:\n%s", handOut)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// It was asked first and the other bridge has already exited: it is
+	// still there.
+	lr.waitGateway("byhand", "still online", connected)
+	if err := ac.Restart(ctx, "byhand"); err != nil {
+		t.Fatalf("the bridge run by hand went away: %v", err)
+	}
+}

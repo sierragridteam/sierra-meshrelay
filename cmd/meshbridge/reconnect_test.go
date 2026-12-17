@@ -77,8 +77,21 @@ func TestWaitForRestart(t *testing.T) {
 			t.Errorf("%s: got %d, %v; want %d", name, got, err, tc.want)
 		}
 	}
+	// A poll that fails in the middle doesn't lose the verdict.
 	boom := errors.New("boom")
-	if _, err := waitForRestart(ms, time.Second, time.Second, func() (bool, error) { return false, boom }); !errors.Is(err, boom) {
+	seq := onlines(true, false, false, true)
+	n := 0
+	got, err := waitForRestart(ms, 20*ms, time.Second, func() (bool, error) {
+		if n++; n == 2 {
+			return false, boom
+		}
+		return seq()
+	})
+	if err != nil || got != restartDone {
+		t.Fatalf("with one failed poll: got %d, %v", got, err)
+	}
+	// Nothing but errors: the error comes back.
+	if _, err := waitForRestart(ms, 20*ms, 40*ms, func() (bool, error) { return false, boom }); !errors.Is(err, boom) {
 		t.Fatalf("err = %v", err)
 	}
 }

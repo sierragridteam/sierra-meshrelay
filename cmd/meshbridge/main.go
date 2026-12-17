@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -336,5 +337,12 @@ func restartFunc(managed bool, exit func()) func() {
 	if !managed {
 		return nil
 	}
-	return exit
+	return func() {
+		restartRequested.Store(true)
+		exit()
+	}
 }
+
+// restartRequested is set once the bridge is exiting because the relay
+// asked it to restart, so the exit isn't reported as a failure.
+var restartRequested atomic.Bool

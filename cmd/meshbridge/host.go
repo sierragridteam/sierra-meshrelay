@@ -511,25 +511,29 @@ const (
 // was asked to restart. A bridge that is still online after dropBy didn't
 // restart (its service takes seconds to start it again, so the gap can't be
 // missed at this interval); one that went offline is waited for until
-// timeout.
+// timeout. A poll that fails is skipped, since the request has already been
+// sent; the error is returned only if no poll has succeeded by the timeout.
 func waitForRestart(interval, dropBy, timeout time.Duration, online func() (bool, error)) (int, error) {
 	start := time.Now()
-	dropped := false
+	polled, dropped := false, false
 	for {
 		time.Sleep(interval)
 		on, err := online()
-		if err != nil {
-			return 0, err
-		}
 		switch {
+		case err != nil:
 		case !on:
-			dropped = true
+			polled, dropped = true, true
 		case dropped:
 			return restartDone, nil
 		case time.Since(start) > dropBy:
 			return restartNotSeen, nil
+		default:
+			polled = true
 		}
 		if time.Since(start) > timeout {
+			if !polled {
+				return 0, err
+			}
 			return restartNotBack, nil
 		}
 	}
