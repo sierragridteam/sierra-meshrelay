@@ -363,10 +363,10 @@ Pushing a `v*` tag runs `.github/workflows/release.yml`: it builds the archives 
 
 Ed25519 could be forged by a large quantum computer, and the key built into a bridge is its one long-lived trust root, so ML-DSA is there as a second lock, not a replacement. What a bridge requires depends on the build it runs:
 
-- **No ML-DSA key built in** (every release up to and including the ones made while `releaseKeyMLDSA` is empty): the Ed25519 signature only. It never downloads `SHA256SUMS.mldsa.sig`, so a release may carry one or not.
+- **No ML-DSA key built in** (every release up to and including v0.17.0): the Ed25519 signature only. It never downloads `SHA256SUMS.mldsa.sig`, so a release may carry one or not.
 - **An ML-DSA key built in:** both signatures, each against its own key. A release whose ML-DSA signature is missing, malformed or wrong is refused exactly as one with a bad Ed25519 signature is: nothing is staged and the running binary stays.
 
-`releaseKeyMLDSA` is **empty today**: releases are Ed25519 only, and `signrelease` says so with a warning on every release (an annotation on the workflow run). `signrelease` refuses to sign when the seed and the built-in key disagree: a key built in without its seed in the secret, a seed that isn't that key's, or a seed with no key built in.
+`releaseKeyMLDSA` is **set** since the first release after v0.17.0: every release from then on carries both signatures. (A build with the constant empty signs with Ed25519 only, and `signrelease` says so with a warning.) `signrelease` refuses to sign when the seed and the built-in key disagree: a key built in without its seed in the secret, a seed that isn't that key's, or a seed with no key built in.
 
 #### Turning ML-DSA on (once, by the repo owner)
 
