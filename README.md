@@ -280,6 +280,7 @@ How `connect` behaves:
 meshbridge admin gateways                   # bridges, nodes, versions, last seen
 meshbridge admin logs <gateway> -f          # a bridge's log lines (never message content)
 meshbridge admin reconnect <gateway>        # have a bridge look for its node now; -yes if a client is using it
+meshbridge admin restart <gateway>          # have the bridge's service restart it (v0.18.1 and later, installed as a service)
 meshbridge admin accept-node <gateway>      # accept the node a bridge reports when it isn't the one on record
 meshbridge admin remove <gateway>           # revoke and disconnect a gateway
 meshbridge admin update-bridges v0.8.1 -gateway mission-gateway   # offer a release to one gateway (canary)

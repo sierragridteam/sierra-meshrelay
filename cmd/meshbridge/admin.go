@@ -34,6 +34,8 @@ Usage:
   meshbridge admin remove <gateway> [-yes]       Delete a gateway (revokes its token, disconnects its bridge)
   meshbridge admin logs <gateway> [-n 50] [-f]   A bridge's recent log lines and connects/disconnects
   meshbridge admin reconnect <gateway> [-yes]    Have a bridge look for its node now (ends any session using it)
+  meshbridge admin restart <gateway> [-yes]      Have a bridge's service restart it (ends any session using it;
+                                                 bridges before v0.18.1, or run by hand, ignore it)
   meshbridge admin accept-node <gateway> [-yes]  Accept the node a gateway's bridge reports when it isn't the one
                                                  on record (a host can switch nodes themselves: meshbridge change-node)
   meshbridge admin access grant <gateway> <label> [-expires 180d] [-note text]
@@ -83,7 +85,7 @@ func cmdAdmin(args []string) (err error) {
 	days := fs.Float64("days", 7, "invite: days until it expires (max 30)")
 	node := fs.String("node", "", "invite: only redeemable by the node with this pubkey")
 	note := fs.String("note", "", "invite, access grant, client add: a note for admins")
-	yes := fs.Bool("yes", false, "remove, reconnect, accept-node, repeater add, access/client remove: don't ask for confirmation")
+	yes := fs.Bool("yes", false, "remove, reconnect, restart, accept-node, repeater add, access/client remove: don't ask for confirmation")
 	expires := fs.String("expires", "", "access grant, client add: days until the token expires, like 90d (default: 180d for access, never for admin)")
 	role := fs.String("role", "", "client set: the new role (admin)")
 	lines := fs.Int("n", 50, "logs: how many lines")
@@ -388,6 +390,44 @@ func cmdAdmin(args []string) (err error) {
 		fmt.Printf("Accepted: %s now uses %s.\n", name, reported)
 		return nil
 
+	case "restart":
+		name := arg(0)
+		if name == "" {
+			return fmt.Errorf("usage: meshbridge admin restart <gateway> [-yes]")
+		}
+		g, err := findGateway(ctx, c, name)
+		if err != nil {
+			return err
+		}
+		if !g.Online {
+			return fmt.Errorf("%s's bridge is offline, so it can't be asked to restart. Its host needs to restart it", name)
+		}
+		if g.Lease != nil && !*yes {
+			return fmt.Errorf("%s is in use by %s; restarting ends that session. Use -yes to do it anyway", name, g.Lease.Client)
+		}
+		if err := c.Restart(ctx, name); err != nil {
+			return err
+		}
+		fmt.Printf("Asked %s's bridge to restart…\n", name)
+		restarted, err := waitForRestart(time.Second, 20*time.Second, 2*time.Minute, func() (bool, error) {
+			g, err := findGateway(ctx, c, name)
+			return g.Online, err
+		})
+		if err != nil {
+			return err
+		}
+		switch restarted {
+		case restartDone:
+			fmt.Printf("%s's bridge restarted and is connected again.\n", name)
+		case restartNotSeen:
+			fmt.Printf("%s's bridge stayed connected, so it didn't restart. A bridge older than v0.18.1, or one not started by\n"+
+				"the service \"meshbridge install\" sets up, ignores the request (versions: meshbridge admin gateways).\n"+
+				"Its host can restart it.\n", name)
+		case restartNotBack:
+			fmt.Printf("%s's bridge went offline and hasn't come back yet. Check: meshbridge admin gateways\n", name)
+		}
+		return nil
+
 	case "reconnect":
 		name := arg(0)
 		if name == "" {
@@ -544,7 +584,7 @@ func findGateway(ctx context.Context, c *admin.Client, name string) (admin.Gatew
 // adminCommands are the admin subcommands, checked before the token is
 // loaded so a typo isn't reported as a missing token.
 var adminCommands = []string{"pairings", "approve", "deny", "invite", "invites", "revoke", "remove", "rm",
-	"gateways", "update-bridges", "logs", "reconnect", "accept-node", "repeaters", "repeater", "access", "clients", "client"}
+	"gateways", "update-bridges", "logs", "reconnect", "restart", "accept-node", "repeaters", "repeater", "access", "clients", "client"}
 
 // isPubkey reports whether s is a full 64-hex-character pubkey.
 func isPubkey(s string) bool {

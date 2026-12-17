@@ -287,6 +287,13 @@ func (b *Bridge) handleControl(s *session, data []byte) {
 		}
 	case meshproto.TypeRelink:
 		b.Relink()
+	case meshproto.TypeRestart:
+		if b.opts.OnRestart != nil {
+			b.log.Info("restart requested by the relay; exiting so the service starts the bridge again")
+			go b.opts.OnRestart()
+		} else {
+			b.log.Warn("the relay asked for a restart, but this bridge isn't running as an installed service; ignoring it")
+		}
 	case meshproto.TypeUpdateAvailable:
 		var m meshproto.UpdateAvailable
 		if json.Unmarshal(data, &m) != nil {

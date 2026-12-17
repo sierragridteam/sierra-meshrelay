@@ -3,13 +3,17 @@ package main
 import (
 	"bytes"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sierragridteam/sierra-meshrelay/internal/update"
+	"github.com/sierragridteam/sierra-meshrelay/meshproto"
 )
 
 func stage(t *testing.T, dir, version string, ready bool) {
@@ -95,5 +99,74 @@ func TestReportApplied(t *testing.T) {
 	reportApplied(dir, log)
 	if s := out.String(); !strings.Contains(s, "level=ERROR") || !strings.Contains(s, "the new binary didn't run") {
 		t.Fatalf("failed:\n%s", s)
+	}
+}
+
+// An offer can reach a bridge before the release is published. The failed
+// download must not stop the bridge from trying when the release is
+// offered again.
+func TestOfferRetriedAfterFailedDownload(t *testing.T) {
+	old := version
+	version = "v0.0.1"
+	defer func() { version = old }()
+
+	var gets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		gets.Add(1)
+		http.NotFound(w, nil)
+	}))
+	defer srv.Close()
+
+	log, buf := testLog()
+	u := &autoUpdater{dir: t.TempDir(), log: log, managed: true, allowHTTP: true, backoff: time.Millisecond}
+	m := meshproto.UpdateAvailable{Type: meshproto.TypeUpdateAvailable, Version: "v0.0.2", URL: srv.URL + "/v0.0.2"}
+
+	u.offer(m)
+	first := gets.Load()
+	if first != 3 {
+		t.Fatalf("first offer made %d requests, want 3 attempts", first)
+	}
+	if !strings.Contains(buf.String(), "until it is offered again") {
+		t.Fatalf("log doesn't say the update will be retried:\n%s", buf)
+	}
+	u.offer(m)
+	if gets.Load() == first {
+		t.Fatal("the second offer of a release that couldn't be downloaded was ignored")
+	}
+}
+
+// offerTwice offers a release served by handler twice and returns how many
+// requests each offer made.
+func offerTwice(t *testing.T, handler http.HandlerFunc) (first, second int32, logs string) {
+	t.Helper()
+	old := version
+	version = "v0.0.1"
+	defer func() { version = old }()
+	var gets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gets.Add(1)
+		handler(w, r)
+	}))
+	defer srv.Close()
+	log, buf := testLog()
+	u := &autoUpdater{dir: t.TempDir(), log: log, managed: true, allowHTTP: true, backoff: time.Millisecond}
+	m := meshproto.UpdateAvailable{Type: meshproto.TypeUpdateAvailable, Version: "v0.0.2", URL: srv.URL + "/v0.0.2"}
+	u.offer(m)
+	first = gets.Load()
+	u.offer(m)
+	return first, gets.Load() - first, buf.String()
+}
+
+// A release that is there but doesn't verify is not downloaded again by
+// this process, however often it is offered.
+func TestOfferNotRetriedAfterBadSignature(t *testing.T) {
+	first, second, logs := offerTwice(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("not a signature"))
+	})
+	if first == 0 || !strings.Contains(logs, "update failed; staying on this version") {
+		t.Fatalf("the first offer wasn't refused (%d requests):\n%s", first, logs)
+	}
+	if second != 0 {
+		t.Fatalf("a release with a bad signature was downloaded again (%d requests)", second)
 	}
 }

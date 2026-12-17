@@ -101,6 +101,7 @@ const (
 	TypeAttach          = "attach"
 	TypeDetach          = "detach"
 	TypeRelink          = "relink"
+	TypeRestart         = "restart"
 	TypeUpdateAvailable = "update_available"
 	TypeError           = "error"
 	TypeLease           = "lease"
@@ -225,6 +226,12 @@ type Detach struct {
 
 // Relink asks the bridge to reopen its node link and re-run the identity check.
 type Relink struct {
+	Type string `json:"type"`
+}
+
+// Restart asks the bridge to exit so that its service manager starts it
+// again. Only a bridge installed as a service acts on it.
+type Restart struct {
 	Type string `json:"type"`
 }
 

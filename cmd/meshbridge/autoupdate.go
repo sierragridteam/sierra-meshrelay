@@ -28,8 +28,16 @@ type autoUpdater struct {
 	// restart is how a Linux service gets its update applied: exit, and
 	// systemd's ExecStartPre installs it before starting again.
 	restart func()
+	// backoff is the wait before the second download attempt (the third
+	// waits twice as long); zero means a minute.
+	backoff time.Duration
 
-	mu   sync.Mutex
+	mu sync.Mutex
+	// done holds the versions this process won't look at again: ones it
+	// staged, and ones whose signature or checksum didn't verify. A release
+	// that couldn't be downloaded isn't in it, so the next offer (the bridge
+	// reconnecting, or an admin offering it again) tries again: the offer
+	// can arrive before the release is published.
 	busy bool
 	done map[string]bool
 }
@@ -69,13 +77,21 @@ func (u *autoUpdater) offer(m meshproto.UpdateAvailable) {
 		if err == nil {
 			break
 		}
-		if attempt == 3 || strings.Contains(err.Error(), "signature") || strings.Contains(err.Error(), "checksum") {
+		if strings.Contains(err.Error(), "signature") || strings.Contains(err.Error(), "checksum") {
 			u.log.Error("update failed; staying on this version", "version", m.Version, "error", err)
 			u.markDone(m.Version)
 			return
 		}
+		if attempt == 3 {
+			u.log.Error("update download failed; staying on this version until it is offered again", "version", m.Version, "error", err)
+			return
+		}
 		u.log.Warn("update download failed; retrying", "version", m.Version, "error", err)
-		time.Sleep(time.Duration(attempt) * time.Minute)
+		backoff := u.backoff
+		if backoff == 0 {
+			backoff = time.Minute
+		}
+		time.Sleep(time.Duration(attempt) * backoff)
 	}
 	u.markDone(m.Version)
 	u.log.Info("update downloaded and verified", "version", m.Version)

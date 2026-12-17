@@ -52,3 +52,57 @@ func TestWaitForNodeReturnsErrors(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func onlines(seq ...bool) func() (bool, error) {
+	i := 0
+	return func() (bool, error) {
+		on := seq[min(i, len(seq)-1)]
+		i++
+		return on, nil
+	}
+}
+
+func TestWaitForRestart(t *testing.T) {
+	ms := time.Millisecond
+	for name, tc := range map[string]struct {
+		seq  []bool
+		want int
+	}{
+		"went away and came back": {[]bool{true, false, false, true}, restartDone},
+		"never went away":         {[]bool{true}, restartNotSeen},
+		"went away for good":      {[]bool{true, false}, restartNotBack},
+	} {
+		got, err := waitForRestart(ms, 20*ms, 60*ms, onlines(tc.seq...))
+		if err != nil || got != tc.want {
+			t.Errorf("%s: got %d, %v; want %d", name, got, err, tc.want)
+		}
+	}
+	// A poll that fails in the middle doesn't lose the verdict.
+	boom := errors.New("boom")
+	seq := onlines(true, false, false, true)
+	n := 0
+	got, err := waitForRestart(ms, 20*ms, time.Second, func() (bool, error) {
+		if n++; n == 2 {
+			return false, boom
+		}
+		return seq()
+	})
+	if err != nil || got != restartDone {
+		t.Fatalf("with one failed poll: got %d, %v", got, err)
+	}
+	// Nothing but errors: the error comes back.
+	if _, err := waitForRestart(ms, 20*ms, 40*ms, func() (bool, error) { return false, boom }); !errors.Is(err, boom) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRestartFunc(t *testing.T) {
+	if restartFunc(false, func() {}) != nil {
+		t.Fatal("a bridge run by hand must not exit when the relay asks for a restart")
+	}
+	called := false
+	restartFunc(true, func() { called = true })()
+	if !called {
+		t.Fatal("a service's restart doesn't end the bridge")
+	}
+}

@@ -65,7 +65,15 @@ func (h *serviceHandler) Execute(_ []string, req <-chan svc.ChangeRequest, statu
 	for {
 		select {
 		case err := <-done:
-			// The bridge only returns on its own when something is wrong.
+			// The bridge returns on its own when the relay asked it to
+			// restart, or when something is wrong. Either way the service
+			// ends with a failure code: that is what makes the service
+			// manager's recovery settings start it again.
+			if err == nil && restartRequested.Load() {
+				fmt.Fprintf(h.out, "time=%s level=INFO msg=\"meshbridge exiting to restart, as the relay asked; Windows starts it again\"\n",
+					time.Now().Format(time.RFC3339))
+				return true, 1
+			}
 			if err == nil {
 				err = fmt.Errorf("the bridge stopped unexpectedly")
 			}

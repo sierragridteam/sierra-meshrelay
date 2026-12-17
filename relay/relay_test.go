@@ -714,6 +714,31 @@ func TestRotateTokenClosesSession(t *testing.T) {
 	h.bridge("gw-a", out["bridge_token"].(string), pubkeyA)
 }
 
+func TestAskBridgeToRestart(t *testing.T) {
+	h := newHarness(t, Config{})
+	tok := h.createGateway("gw-a")
+	h.createGateway("gw-b")
+
+	// Not connected: nothing to ask.
+	code, _ := h.api("POST", "/gateways/gw-b/restart", h.admin, nil)
+	assert.Equal(t, http.StatusConflict, code)
+	code, _ = h.api("POST", "/gateways/nope/restart", h.admin, nil)
+	assert.Equal(t, http.StatusNotFound, code)
+
+	b := h.bridge("gw-a", tok, pubkeyA)
+	// Admins only.
+	code, _ = h.api("POST", "/gateways/gw-a/restart", "", nil)
+	assert.Equal(t, http.StatusUnauthorized, code)
+	code, _ = h.api("POST", "/gateways/gw-a/restart", tok, nil)
+	assert.Equal(t, http.StatusUnauthorized, code, "the bridge's own token")
+	code, _ = h.api("POST", "/gateways/gw-a/restart", h.hostToken("gw-a", "x"), nil)
+	assert.Equal(t, http.StatusForbidden, code, "a host token for that gateway")
+
+	code, _ = h.api("POST", "/gateways/gw-a/restart", h.admin, nil)
+	assert.Equal(t, http.StatusOK, code)
+	b.expect("restart")
+}
+
 func TestRelinkAndDelete(t *testing.T) {
 	h := newHarness(t, Config{})
 	tok := h.createGateway("gw-a")

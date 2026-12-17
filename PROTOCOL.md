@@ -27,6 +27,7 @@ Why this split:
 | `paused` | Done | Done (`meshbridge pause`/`resume`, local control API) | n/a |
 | Shared repeaters (`gateway/repeaters`) | Done | Done (`meshbridge repeater`) | n/a |
 | Bridge logs (`log`) | Done | Done (`host.send_logs`) | n/a |
+| Restart (`restart`) | Done (`POST /gateways/{name}/restart`) | Done (installed service only) | n/a |
 | Updates (`update_available`) | Done (`PUT /bridge-update`) | Done (signed releases; `host.auto_update`) | n/a |
 | Listening with no client attached (`listen`, `heard`) | Done (`Config.Listen`, `Listener`) | Done (`host.share_heard`) | n/a |
 | Public channel messages and advert senders in `heard` (`heard_channels`) | Done (`Config.HeardChannels`) | Done (`host.share_messages`) | n/a |
@@ -303,13 +304,23 @@ Read from the MeshCore `companion-v1.19.0` source, not yet tried on a radio. One
 
 The bridge closes and reopens its connection to the node, then re-runs the identity check and sends `node_status`. Used to clear a stuck node session.
 
+### `restart` (relay → bridge, optional)
+
+```json
+{ "type": "restart" }
+```
+
+Sent when an admin asks for it (`POST /gateways/{name}/restart`, `meshbridge admin restart`). A bridge installed as a service exits, and its service manager starts it again: systemd after 5 seconds (`Restart=always`); Windows after 5 seconds, then 15, then 60 for each further restart within a day (the service's recovery settings, which count every restart as a failure). It comes back with a new `hello`, having forgotten anything it kept only in memory. Any client session ends.
+
+A bridge not started by that service (run by hand, or by a systemd unit from before v0.7.0 that lacks `run -service`) logs the request and keeps running, because nothing is known to start it again. Bridges before v0.18.1 ignore the message, as they do any unknown type. The relay gets no reply either way: the bridge going offline and reconnecting is the sign that it restarted.
+
 ### `update_available` (relay → bridge, optional)
 
 ```json
 { "type": "update_available", "version": "v0.7.0", "url": "https://github.com/sierragridteam/sierra-meshrelay/releases/download/v0.7.0", "sha256": "", "sig": "" }
 ```
 
-The relay offers the release an admin chose (`PUT /bridge-update`) to each bridge running something else, when it connects and when the choice changes. `url` is the release's download directory. The relay doesn't vouch for it: the bridge downloads `SHA256SUMS` and `SHA256SUMS.sig` from there and installs only if the signature verifies against a release key built into the bridge, and the archive for its platform matches. The signature is ed25519 over `meshbridge release <version>\n` followed by `SHA256SUMS`, base64. `sha256` and `sig` are unused (empty).
+The relay offers the release an admin chose (`PUT /bridge-update`) to each bridge running something else, when it connects and each time an admin sets the choice. `url` is the release's download directory. The relay doesn't vouch for it: the bridge downloads `SHA256SUMS` and `SHA256SUMS.sig` from there and installs only if the signature verifies against a release key built into the bridge, and the archive for its platform matches. The signature is ed25519 over `meshbridge release <version>\n` followed by `SHA256SUMS`, base64. `sha256` and `sig` are unused (empty).
 
 A bridge with an ML-DSA release key built in also downloads `SHA256SUMS.mldsa.sig` and requires both signatures: it is ML-DSA-65 (FIPS 204) over the same message, with the context string `meshbridge-release-mldsa65-v1`, base64. A release without it, or with one that doesn't verify, is refused. A bridge with no ML-DSA key built in (every version before the key was added) never requests that file and ignores it.
 
