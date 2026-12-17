@@ -1,7 +1,9 @@
 name: release
 
 # Pushing a v* tag builds meshbridge for every target and publishes a GitHub
-# release with the archives, SHA256SUMS and its signature (SHA256SUMS.sig).
+# release with the archives, SHA256SUMS and its signatures: SHA256SUMS.sig
+# (ed25519) and, once meshbridge has an ML-DSA release key built in,
+# SHA256SUMS.mldsa.sig. See "Release signing" in the README.
 on:
   push:
     tags: ["v*"]
@@ -24,6 +26,9 @@ jobs:
       - name: Sign (for bridges' auto-update)
         env:
           MESHBRIDGE_RELEASE_SIGNING_KEY: ${{ secrets.MESHBRIDGE_RELEASE_SIGNING_KEY }}
+          # Empty until the ML-DSA key exists; signrelease then signs with
+          # ed25519 only and warns.
+          MESHBRIDGE_RELEASE_SIGNING_KEY_MLDSA: ${{ secrets.MESHBRIDGE_RELEASE_SIGNING_KEY_MLDSA }}
         run: go run ./cmd/signrelease "$GITHUB_REF_NAME" dist/SHA256SUMS
       - name: Publish
         env:
