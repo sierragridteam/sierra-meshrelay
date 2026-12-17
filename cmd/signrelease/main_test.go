@@ -64,7 +64,7 @@ func TestSignRelease(t *testing.T) {
 				env["GITHUB_ACTIONS"] = "true"
 			}
 			var stdout, stderr bytes.Buffer
-			err := run([]string{version, path}, func(k string) string { return env[k] }, c.keys, &stdout, &stderr)
+			err := run([]string{version, path}, func(k string) string { return env[k] }, c.keys, strings.NewReader(""), &stdout, &stderr)
 			for _, secret := range []string{edSeed, mlSeed} {
 				if strings.Contains(stdout.String()+stderr.String(), secret) || (err != nil && strings.Contains(err.Error(), secret)) {
 					t.Fatal("printed a seed")
@@ -115,15 +115,16 @@ func TestKeygenMLDSA(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 	var stdout, stderr bytes.Buffer
-	if err := run([]string{"keygen-mldsa"}, func(string) string { return "" }, &update.Keys{}, &stdout, &stderr); err != nil {
+	if err := run([]string{"keygen-mldsa"}, func(string) string { return "" }, &update.Keys{}, strings.NewReader(""), &stdout, &stderr); err != nil {
 		t.Fatal(err)
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
 		t.Fatalf("keygen wrote %d files", len(entries))
 	}
-	// Label, value, blank, label, value.
+	// Three of: label, value, blank.
 	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
-	if len(lines) != 5 || !strings.Contains(lines[0], mldsaSeedEnv) || !strings.Contains(lines[3], "releaseKeyMLDSA") {
+	if len(lines) != 8 || !strings.Contains(lines[0], mldsaSeedEnv) || !strings.Contains(lines[3], "releaseKeyMLDSA") ||
+		!strings.Contains(lines[6], "fingerprint") {
 		t.Fatalf("output:\n%s", stdout.String())
 	}
 	seed, err := base64.StdEncoding.DecodeString(lines[1])
@@ -145,14 +146,76 @@ func TestKeygenMLDSA(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "SHA256SUMS")
 	_ = os.WriteFile(path, []byte("abc  x\n"), 0o644)
 	env := map[string]string{seedEnv: b64(edPriv.Seed()), mldsaSeedEnv: lines[1]}
-	if err := run([]string{"v1.0.0", path}, func(k string) string { return env[k] }, keys, &stdout, &stderr); err != nil {
+	if err := run([]string{"v1.0.0", path}, func(k string) string { return env[k] }, keys, strings.NewReader(""), &stdout, &stderr); err != nil {
 		t.Fatal(err)
+	}
+
+	// pubkey-mldsa derives the same public key and fingerprint from the
+	// seed, on stdin or in the environment, and prints no seed.
+	noEnv := func(string) string { return "" }
+	for name, in := range map[string]struct {
+		getenv func(string) string
+		stdin  string
+	}{
+		"stdin":       {noEnv, lines[1] + "\n"},
+		"environment": {func(k string) string { return env[k] }, ""},
+	} {
+		var out bytes.Buffer
+		if err := run([]string{"pubkey-mldsa"}, in.getenv, &update.Keys{}, strings.NewReader(in.stdin), &out, &stderr); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !strings.Contains(out.String(), "\n"+lines[4]+"\n") || !strings.Contains(out.String(), "\n"+lines[7]+"\n") {
+			t.Errorf("%s: not the key keygen printed:\n%s", name, out.String())
+		}
+		if strings.Contains(out.String(), lines[1]) {
+			t.Errorf("%s: printed the seed", name)
+		}
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Fatalf("wrote %d files", len(entries))
+	}
+}
+
+func TestPubkeyMLDSA(t *testing.T) {
+	ml, _ := mldsa.GenerateKey(mldsa.MLDSA65())
+	other, _ := mldsa.GenerateKey(mldsa.MLDSA65())
+	builtIn := &update.Keys{MLDSA: []*mldsa.PublicKey{ml.PublicKey()}}
+	noEnv := func(string) string { return "" }
+	pubkey := func(keys *update.Keys, stdin string) (string, error) {
+		var out bytes.Buffer
+		err := run([]string{"pubkey-mldsa"}, noEnv, keys, strings.NewReader(stdin), &out, &bytes.Buffer{})
+		return out.String(), err
+	}
+	// Against the key built into meshbridge: the backup check after the ceremony.
+	if out, err := pubkey(builtIn, b64(ml.Bytes())); err != nil || !strings.Contains(out, "This is the seed of the ML-DSA release key built into meshbridge") {
+		t.Fatalf("the right seed: %v\n%s", err, out)
+	}
+	if _, err := pubkey(builtIn, b64(other.Bytes())); err == nil || !strings.Contains(err.Error(), "NOT the seed") {
+		t.Fatalf("another key's seed: %v", err)
+	}
+	// A damaged copy is an error, and the error doesn't repeat it.
+	for name, bad := range map[string]string{
+		"empty":          "",
+		"truncated":      b64(ml.Bytes())[:40],
+		"not a seed":     "correct horse battery staple",
+		"the public key": b64(ml.PublicKey().Bytes()),
+	} {
+		_, err := pubkey(&update.Keys{}, bad)
+		if err == nil || !strings.Contains(err.Error(), "must be a base64 ML-DSA seed") {
+			t.Errorf("%s: %v", name, err)
+		} else if bad != "" && strings.Contains(err.Error(), bad) {
+			t.Errorf("%s: the error repeats the input", name)
+		}
+	}
+	// A seed on the command line is a usage error, not a third way in.
+	if err := run([]string{"pubkey-mldsa", b64(ml.Bytes())}, noEnv, &update.Keys{}, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Fatal("took a seed from the command line")
 	}
 }
 
 func TestUsage(t *testing.T) {
 	for _, args := range [][]string{nil, {"v1.0.0"}, {"keygen-mldsa", "extra", "more"}} {
-		if err := run(args, func(string) string { return "" }, &update.Keys{}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "usage") {
+		if err := run(args, func(string) string { return "" }, &update.Keys{}, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "usage") {
 			t.Errorf("%v: %v", args, err)
 		}
 	}

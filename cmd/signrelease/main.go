@@ -16,15 +16,21 @@
 //   - a key built in and its seed: signs with both;
 //   - one without the other, or a seed for another key: fails.
 //
-// To make the ML-DSA key pair (once; see "Release signing" in the README):
+// To make the ML-DSA key pair (once; see "Release signing" in the README),
+// and to check a copy of its seed by deriving the public key from it again:
 //
 //	go run ./cmd/signrelease keygen-mldsa
+//	go run ./cmd/signrelease pubkey-mldsa   # seed on stdin, or in the variable above
+//
+// Neither writes files, and a seed is never taken from the command line.
 package main
 
 import (
 	"crypto/ed25519"
 	"crypto/mldsa"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -42,7 +48,7 @@ const (
 func main() {
 	keys, err := update.Trusted()
 	if err == nil {
-		err = run(os.Args[1:], os.Getenv, keys, os.Stdout, os.Stderr)
+		err = run(os.Args[1:], os.Getenv, keys, os.Stdin, os.Stdout, os.Stderr)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "signrelease:", err)
@@ -51,12 +57,16 @@ func main() {
 }
 
 // run signs for the bridges that trust keys (the ones built into meshbridge).
-func run(args []string, getenv func(string) string, keys *update.Keys, stdout, stderr io.Writer) error {
+func run(args []string, getenv func(string) string, keys *update.Keys, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 1 && args[0] == "keygen-mldsa" {
 		return keygenMLDSA(stdout)
 	}
+	if len(args) == 1 && args[0] == "pubkey-mldsa" {
+		return pubkeyMLDSA(getenv, keys, stdin, stdout)
+	}
 	if len(args) != 2 {
-		return errors.New("usage: signrelease <version> <path/to/SHA256SUMS>\n       signrelease keygen-mldsa")
+		return errors.New("usage: signrelease <version> <path/to/SHA256SUMS>\n" +
+			"       signrelease keygen-mldsa\n       signrelease pubkey-mldsa")
 	}
 	version, path := args[0], args[1]
 	seed, err := base64.StdEncoding.DecodeString(strings.TrimSpace(getenv(seedEnv)))
@@ -123,20 +133,36 @@ func mldsaSigningKey(seedB64 string, keys *update.Keys) (*mldsa.PrivateKey, erro
 		return nil, fmt.Errorf("$%s is set, but meshbridge has no ML-DSA release key built in "+
 			"(releaseKeyMLDSA in internal/update/update.go): commit the public key first, or unset the seed", mldsaSeedEnv)
 	}
+	key, err := mldsaKeyFromSeed(seedB64, "$"+mldsaSeedEnv)
+	if err != nil {
+		return nil, err
+	}
+	if !trustsMLDSA(keys, key) {
+		return nil, fmt.Errorf("$%s isn't the seed of the ML-DSA release key built into meshbridge", mldsaSeedEnv)
+	}
+	return key, nil
+}
+
+// mldsaKeyFromSeed decodes a base64 seed; what names where it came from.
+func mldsaKeyFromSeed(seedB64, what string) (*mldsa.PrivateKey, error) {
 	seed, err := base64.StdEncoding.DecodeString(seedB64)
 	if err != nil || len(seed) != mldsa.PrivateKeySize {
-		return nil, fmt.Errorf("$%s must be a base64 ML-DSA seed (%d bytes)", mldsaSeedEnv, mldsa.PrivateKeySize)
+		return nil, fmt.Errorf("%s must be a base64 ML-DSA seed (%d bytes)", what, mldsa.PrivateKeySize)
 	}
 	key, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)
 	if err != nil {
-		return nil, fmt.Errorf("$%s: %w", mldsaSeedEnv, err)
+		return nil, fmt.Errorf("%s: %w", what, err)
 	}
+	return key, nil
+}
+
+func trustsMLDSA(keys *update.Keys, key *mldsa.PrivateKey) bool {
 	for _, trusted := range keys.MLDSA {
 		if trusted.Equal(key.PublicKey()) {
-			return key, nil
+			return true
 		}
 	}
-	return nil, fmt.Errorf("$%s isn't the seed of the ML-DSA release key built into meshbridge", mldsaSeedEnv)
+	return false
 }
 
 func warnNoMLDSA(stderr io.Writer, actions bool) {
@@ -158,8 +184,50 @@ func keygenMLDSA(stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	enc := base64.StdEncoding.EncodeToString
-	fmt.Fprintf(stdout, "seed (SECRET: the Actions secret %s, and an offline backup; nowhere else):\n%s\n\n", mldsaSeedEnv, enc(key.Bytes()))
-	fmt.Fprintf(stdout, "public key (not secret: the releaseKeyMLDSA constant in internal/update/update.go):\n%s\n", enc(key.PublicKey().Bytes()))
+	fmt.Fprintf(stdout, "seed (SECRET: an offline backup, then the Actions secret %s; nowhere else):\n%s\n\n",
+		mldsaSeedEnv, base64.StdEncoding.EncodeToString(key.Bytes()))
+	printMLDSAPublicKey(stdout, key.PublicKey())
 	return nil
+}
+
+// pubkeyMLDSA prints the public key of a seed, to check a copy of the seed
+// (a backup, or what is about to go into the Actions secret, which can't be
+// read back) against the key keygen-mldsa printed. The seed comes from
+// $MESHBRIDGE_RELEASE_SIGNING_KEY_MLDSA or, if that is empty, from stdin:
+// never from the command line, where other processes and the shell's
+// history would see it. If meshbridge has an ML-DSA key built in, the seed
+// must be that key's.
+func pubkeyMLDSA(getenv func(string) string, keys *update.Keys, stdin io.Reader, stdout io.Writer) error {
+	seedB64, what := strings.TrimSpace(getenv(mldsaSeedEnv)), "$"+mldsaSeedEnv
+	if seedB64 == "" {
+		// A seed is 44 characters; don't read without end.
+		b, err := io.ReadAll(io.LimitReader(stdin, 4096))
+		if err != nil {
+			return err
+		}
+		seedB64, what = strings.TrimSpace(string(b)), "the seed on stdin"
+	}
+	key, err := mldsaKeyFromSeed(seedB64, what)
+	if err != nil {
+		return err
+	}
+	printMLDSAPublicKey(stdout, key.PublicKey())
+	if !keys.RequiresMLDSA() {
+		fmt.Fprintln(stdout, "\nmeshbridge has no ML-DSA release key built in to compare with.")
+		return nil
+	}
+	if !trustsMLDSA(keys, key) {
+		return errors.New("this is NOT the seed of the ML-DSA release key built into meshbridge")
+	}
+	fmt.Fprintln(stdout, "\nThis is the seed of the ML-DSA release key built into meshbridge.")
+	return nil
+}
+
+// printMLDSAPublicKey prints the key and a fingerprint short enough to
+// compare by eye: the SHA-256 of the key's encoding.
+func printMLDSAPublicKey(stdout io.Writer, pub *mldsa.PublicKey) {
+	sum := sha256.Sum256(pub.Bytes())
+	fmt.Fprintf(stdout, "public key (not secret: the releaseKeyMLDSA constant in internal/update/update.go):\n%s\n\n",
+		base64.StdEncoding.EncodeToString(pub.Bytes()))
+	fmt.Fprintf(stdout, "public key fingerprint (SHA-256):\n%s\n", hex.EncodeToString(sum[:]))
 }
