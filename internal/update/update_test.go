@@ -221,6 +221,17 @@ type dualRelease struct {
 
 	mu    sync.Mutex
 	asked map[string]int
+	// broken answers for a file in place of serving it.
+	broken map[string]http.HandlerFunc
+}
+
+func (r *dualRelease) breakFile(name string, h http.HandlerFunc) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.broken == nil {
+		r.broken = map[string]http.HandlerFunc{}
+	}
+	r.broken[name] = h
 }
 
 func (r *dualRelease) set(name string, data []byte) {
@@ -271,7 +282,12 @@ func newDualRelease(t *testing.T, ed ed25519.PrivateKey, ml *mldsa.PrivateKey, v
 		r.mu.Lock()
 		r.asked[name]++
 		b, ok := r.files[name]
+		broken := r.broken[name]
 		r.mu.Unlock()
+		if broken != nil {
+			broken(w, req)
+			return
+		}
 		if !ok {
 			http.NotFound(w, req)
 			return
@@ -509,4 +525,225 @@ func mustKey(t *testing.T, p mldsa.Parameters) *mldsa.PrivateKey {
 		t.Fatal(err)
 	}
 	return k
+}
+
+// TestMLDSASignatureDownloadFails: when the ML-DSA signature can't be
+// fetched for any reason other than not being there, the update fails too.
+// The requirement never degrades to ed25519 only.
+func TestMLDSASignatureDownloadFails(t *testing.T) {
+	const version = "v9.9.9"
+	edPub, edPriv, _ := ed25519.GenerateKey(nil)
+	ml := mustKey(t, mldsa.MLDSA65())
+	both := &Keys{Ed25519: []ed25519.PublicKey{edPub}, MLDSA: []*mldsa.PublicKey{ml.PublicKey()}}
+
+	for name, broken := range map[string]http.HandlerFunc{
+		"HTTP 500": func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "boom", http.StatusInternalServerError)
+		},
+		"HTTP 403": func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "rate limited", http.StatusForbidden)
+		},
+		"connection closed mid-response": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "4412")
+			_, _ = w.Write([]byte("AAAA"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				conn.Close()
+			}
+		},
+		"larger than the download limit": func(w http.ResponseWriter, _ *http.Request) {
+			chunk := bytes.Repeat([]byte("A"), 1<<20)
+			for sent := 0; sent <= maxDownload; sent += len(chunk) {
+				if _, err := w.Write(chunk); err != nil {
+					return
+				}
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newDualRelease(t, edPriv, ml, version)
+			r.breakFile(MLDSASigFile, broken)
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "meshbridge")
+			_ = os.WriteFile(bin, []byte("old"), 0o755)
+			err := (&Stager{Dir: dir, Keys: both}).Stage(context.Background(), r.url, version)
+			if err == nil {
+				t.Fatal("staged without the ML-DSA signature")
+			}
+			if r.requests(MLDSASigFile) == 0 {
+				t.Fatalf("never asked for %s: %v", MLDSASigFile, err)
+			}
+			if v, _ := Staged(dir); v != "" {
+				t.Fatalf("staged %s anyway", v)
+			}
+			if _, statErr := os.Stat(filepath.Join(dir, StageDir)); !os.IsNotExist(statErr) {
+				t.Fatalf("left a staging directory behind: %v", statErr)
+			}
+			if b, _ := os.ReadFile(bin); string(b) != "old" {
+				t.Fatal("the running binary changed")
+			}
+		})
+	}
+}
+
+// builtInKeys sets the test-only extra keys for one test, as -ldflags -X
+// would. Tests that use it must not run in parallel: they share the
+// package's variables.
+func builtInKeys(t *testing.T, ed, ml string) {
+	t.Helper()
+	oldEd, oldML := extraKey, extraKeyMLDSA
+	t.Cleanup(func() { extraKey, extraKeyMLDSA = oldEd, oldML })
+	extraKey, extraKeyMLDSA = ed, ml
+}
+
+// TestBuiltInMLDSAKeyIsRequired: with nil keys, which is how meshbridge
+// calls Stage and Apply, the ML-DSA key built into the binary is enforced.
+func TestBuiltInMLDSAKeyIsRequired(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script as the new binary")
+	}
+	const version = "v9.9.9"
+	edPub, edPriv, _ := ed25519.GenerateKey(nil)
+	ml := mustKey(t, mldsa.MLDSA65())
+	builtInKeys(t, base64.StdEncoding.EncodeToString(edPub), base64.StdEncoding.EncodeToString(ml.PublicKey().Bytes()))
+	edOnly := &Keys{Ed25519: []ed25519.PublicKey{edPub}}
+
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "meshbridge")
+	_ = os.WriteFile(bin, []byte("old"), 0o755)
+
+	// Without the ML-DSA signature: refused at staging.
+	unsigned := newDualRelease(t, edPriv, nil, version)
+	err := (&Stager{Dir: dir}).Stage(context.Background(), unsigned.url, version)
+	if err == nil || !strings.Contains(err.Error(), "no ML-DSA signature") {
+		t.Fatalf("stage without the ML-DSA signature: %v", err)
+	}
+	if v, _ := Staged(dir); v != "" {
+		t.Fatalf("staged %s anyway", v)
+	}
+	// And at apply, when something else staged it.
+	if err := (&Stager{Dir: dir, Keys: edOnly}).Stage(context.Background(), unsigned.url, version); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := Apply(dir, bin, "v0.7.0", nil); err == nil || !strings.Contains(err.Error(), "no ML-DSA signature") {
+		t.Fatalf("apply without the ML-DSA signature: %q %v", v, err)
+	}
+	if b, _ := os.ReadFile(bin); string(b) != "old" {
+		t.Fatal("the running binary changed")
+	}
+
+	// With both: taken.
+	signed := newDualRelease(t, edPriv, ml, version)
+	if err := (&Stager{Dir: dir}).Stage(context.Background(), signed.url, version); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := Apply(dir, bin, "v0.7.0", nil); err != nil || v != version {
+		t.Fatalf("apply: %q %v", v, err)
+	}
+	if b, _ := os.ReadFile(bin); !strings.Contains(string(b), version) {
+		t.Fatalf("binary not replaced: %s", b)
+	}
+}
+
+// TestBrokenBuiltInMLDSAKeyFailsClosed: a built-in ML-DSA key that doesn't
+// parse stops updates. It must never count as "no ML-DSA key".
+func TestBrokenBuiltInMLDSAKeyFailsClosed(t *testing.T) {
+	const version = "v9.9.9"
+	edPub, edPriv, _ := ed25519.GenerateKey(nil)
+	ml := mustKey(t, mldsa.MLDSA65())
+	good := base64.StdEncoding.EncodeToString(ml.PublicKey().Bytes())
+	edOnly := &Keys{Ed25519: []ed25519.PublicKey{edPub}}
+	// A release that is fine in every way: only the built-in key is wrong.
+	r := newDualRelease(t, edPriv, ml, version)
+
+	for name, junk := range map[string]string{
+		"not base64": "junk!",
+		"truncated":  good[:len(good)-8],
+	} {
+		t.Run(name, func(t *testing.T) {
+			builtInKeys(t, base64.StdEncoding.EncodeToString(edPub), junk)
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "meshbridge")
+			_ = os.WriteFile(bin, []byte("old"), 0o755)
+
+			err := (&Stager{Dir: dir}).Stage(context.Background(), r.url, version)
+			if err == nil || !strings.Contains(err.Error(), "ML-DSA release key") {
+				t.Fatalf("stage: %v", err)
+			}
+			if v, _ := Staged(dir); v != "" {
+				t.Fatalf("staged %s anyway", v)
+			}
+
+			if err := (&Stager{Dir: dir, Keys: edOnly}).Stage(context.Background(), r.url, version); err != nil {
+				t.Fatal(err)
+			}
+			if v, err := Apply(dir, bin, "v0.7.0", nil); err == nil || !strings.Contains(err.Error(), "ML-DSA release key") {
+				t.Fatalf("apply: %q %v", v, err)
+			}
+			if b, _ := os.ReadFile(bin); string(b) != "old" {
+				t.Fatal("the running binary changed")
+			}
+			if _, err := os.Stat(bin + ".new"); !os.IsNotExist(err) {
+				t.Fatal("left a new binary behind")
+			}
+		})
+	}
+}
+
+// TestMLDSASignatureCoversTheSums: the two signatures must be over the same
+// SHA256SUMS. A real ML-DSA signature by the trusted key, for this version
+// but over other sums or over none, doesn't stand in.
+func TestMLDSASignatureCoversTheSums(t *testing.T) {
+	const version = "v9.9.9"
+	edPub, edPriv, _ := ed25519.GenerateKey(nil)
+	ml := mustKey(t, mldsa.MLDSA65())
+	both := &Keys{Ed25519: []ed25519.PublicKey{edPub}, MLDSA: []*mldsa.PublicKey{ml.PublicKey()}}
+	sumsB := []byte(strings.Repeat("b", 64) + "  " + AssetName() + "\n")
+	// The version line alone, signed as a release signature is.
+	noSums, err := ml.Sign(nil, []byte("meshbridge release "+version+"\n"), &mldsa.Options{Context: mldsaContext})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, sig := range map[string][]byte{
+		"over other sums": mldsaSig(t, ml, version, sumsB),
+		"over no sums":    []byte(base64.StdEncoding.EncodeToString(noSums) + "\n"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			const want = "ML-DSA signature doesn't verify"
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "meshbridge")
+			_ = os.WriteFile(bin, []byte("old"), 0o755)
+
+			// Sums A with its ed25519 signature, and the other ML-DSA signature.
+			r := newDualRelease(t, edPriv, ml, version)
+			r.set(MLDSASigFile, sig)
+			err := (&Stager{Dir: dir, Keys: both}).Stage(context.Background(), r.url, version)
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("stage: %v, want an error with %q", err, want)
+			}
+			if v, _ := Staged(dir); v != "" {
+				t.Fatalf("staged %s anyway", v)
+			}
+
+			// The same swap made in the staging directory, before apply.
+			good := newDualRelease(t, edPriv, ml, version)
+			if err := (&Stager{Dir: dir, Keys: both}).Stage(context.Background(), good.url, version); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, StageDir, MLDSASigFile), sig, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			v, err := Apply(dir, bin, "v0.7.0", both)
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("apply: %q %v, want an error with %q", v, err, want)
+			}
+			if b, _ := os.ReadFile(bin); string(b) != "old" {
+				t.Fatal("the running binary changed")
+			}
+		})
+	}
 }
