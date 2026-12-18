@@ -2,6 +2,7 @@ package relay
 
 import (
 	"encoding/json"
+	stderrors "errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/dpup/prefab/errors"
 	"google.golang.org/grpc/codes"
+
+	"github.com/sierragridteam/sierra-meshrelay/meshops"
 )
 
 func streamLines(t *testing.T, h http.HandlerFunc) (*httptest.ResponseRecorder, []StreamLine) {
@@ -67,6 +70,42 @@ func TestStreamJSONError(t *testing.T) {
 	last := lines[len(lines)-1]
 	if last.Error == nil || last.Error.Status != http.StatusForbidden || !strings.Contains(last.Error.Message, "refused") {
 		t.Fatalf("%+v", lines)
+	}
+}
+
+// A streamed answer follows the same rule as any other response: an
+// internal error's text stays in the log, and a message written for the
+// caller reaches them whatever the code.
+func TestStreamJSONErrorMessages(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err    error
+		status int
+		want   string
+	}{
+		"internal":    {stderrors.New("dial db 10.0.0.7: refused"), http.StatusInternalServerError, "internal error"},
+		"presentable": {nodeUseErr(meshops.ErrNoReply), http.StatusBadGateway, "the node didn't answer"},
+	} {
+		_, lines := streamLines(t, streamJSON(func(*http.Request) (any, error) { return nil, tc.err }, nil))
+		last := lines[len(lines)-1]
+		if last.Error == nil || last.Error.Status != tc.status || last.Error.Message != tc.want {
+			t.Errorf("%s: %+v, want %d %q", name, last.Error, tc.status, tc.want)
+		}
+	}
+}
+
+// The failures an operator has to act on keep their wording on the way to
+// the client, although their codes are ones prefab answers generically.
+func TestOperatorMessagesReachClients(t *testing.T) {
+	for want, err := range map[string]error{
+		"the node didn't answer": nodeUseErr(meshops.ErrNoReply),
+		"the repeater didn't answer over the mesh; check it's on and in range, then try again": repeaterErr(meshops.ErrNoMeshReply),
+	} {
+		if got := errors.ClientStatus(err).Message(); got != want {
+			t.Errorf("client message %q, want %q", got, want)
+		}
+		if errors.HTTPStatusCode(err) < 500 {
+			t.Errorf("%q: HTTP %d, want a 5xx", want, errors.HTTPStatusCode(err))
+		}
 	}
 }
 
