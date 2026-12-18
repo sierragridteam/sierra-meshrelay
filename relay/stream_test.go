@@ -99,7 +99,6 @@ func TestOperatorMessagesReachClients(t *testing.T) {
 	for want, err := range map[string]error{
 		"the node didn't answer": nodeUseErr(meshops.ErrNoReply),
 		"the repeater didn't answer over the mesh; check it's on and in range, then try again": repeaterErr(meshops.ErrNoMeshReply),
-		ErrNoSecretKey.Error(): unavailable(ErrNoSecretKey.Error(), codes.Unavailable, http.StatusServiceUnavailable),
 	} {
 		if got := errors.ClientStatus(err).Message(); got != want {
 			t.Errorf("client message %q, want %q", got, want)

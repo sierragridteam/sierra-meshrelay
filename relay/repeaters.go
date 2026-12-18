@@ -646,6 +646,17 @@ func nodeUseErr(err error) error {
 	case stderrors.Is(err, meshops.ErrNoReply):
 		return unavailable("the node didn't answer", codes.Unavailable, http.StatusBadGateway)
 	}
+	// What the node itself said. It is the host's own node, so they are
+	// told: it is how they learn that the node, not the relay, is why.
+	var re *meshops.RefusedError
+	switch {
+	case stderrors.As(err, &re):
+		return errors.Wrap(err, 0).WithUserPresentableMessage("%s", re.Error())
+	case stderrors.Is(err, meshops.ErrNotFound):
+		return errors.Wrap(err, 0).WithUserPresentableMessage("%s", meshops.ErrNotFound.Error())
+	case stderrors.Is(err, meshops.ErrDisplaced):
+		return errors.Wrap(err, 0).WithUserPresentableMessage("%s; try again", meshops.ErrDisplaced.Error())
+	}
 	return errors.Wrap(err, 0)
 }
 

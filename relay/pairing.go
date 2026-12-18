@@ -348,6 +348,10 @@ func (r *Relay) handlePairPoll(w http.ResponseWriter, req *http.Request) {
 
 var errInvalidPassphrase = stderrors.New("invalid passphrase")
 
+// errRevokingHostTokens is a re-pair stopped because the gateway's access
+// tokens couldn't be revoked first.
+var errRevokingHostTokens = stderrors.New("revoking the gateway's access tokens")
+
 // redeemInviteLocked approves a pair/start that carries a passphrase. Every
 // failure is errInvalidPassphrase, whatever the reason.
 func (r *Relay) redeemInviteLocked(body meshproto.PairStartRequest, ip string, now time.Time) (meshproto.PairResult, error) {
@@ -490,7 +494,7 @@ func (r *Relay) issueGateway(name, pinned, notes string, allowRepair bool) (toke
 	// else: its access tokens don't carry over. First, so a failure leaves
 	// the gateway as it was rather than re-paired with the old tokens live.
 	if _, err := r.revokeHostTokens(name, "gateway re-paired"); err != nil {
-		return "", false, fmt.Errorf("revoking the gateway's access tokens: %w", err)
+		return "", false, fmt.Errorf("%w: %w", errRevokingHostTokens, err)
 	}
 	if err := r.store.SetGatewayToken(name, TokenHash(token)); err != nil {
 		return "", false, err
@@ -574,7 +578,7 @@ func (r *Relay) apiApprovePairing(req *http.Request, who *ClientRecord) (any, er
 	if body.Gateway == "" {
 		// No name given: name it after the node (or the computer).
 		if body.Gateway, err = r.suggestGatewayName(pr.node.Name, pr.hostLabel); err != nil {
-			return nil, errors.Wrap(err, 0)
+			return nil, errors.Wrap(err, 0).WithUserPresentableMessage("%s; give the gateway a name", err.Error())
 		}
 	}
 	if !ValidGatewayName(body.Gateway) {
@@ -596,6 +600,12 @@ func (r *Relay) apiApprovePairing(req *http.Request, who *ClientRecord) (any, er
 	tok, repaired, err := r.issueGateway(body.Gateway, pinned, body.Notes, body.Repair)
 	if stderrors.Is(err, ErrExists) {
 		return nil, conflict("gateway " + body.Gateway + " already exists; set repair:true to re-pair it (rotates its token)")
+	}
+	if stderrors.Is(err, errRevokingHostTokens) {
+		// The admin needs to know the re-pair didn't happen; the cause
+		// stays in the log.
+		return nil, errors.Wrap(err, 0).WithUserPresentableMessage(
+			"couldn't revoke the gateway's access tokens, so it was not re-paired; try again")
 	}
 	if err != nil {
 		return nil, errors.Wrap(err, 0)
