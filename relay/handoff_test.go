@@ -32,8 +32,9 @@ func TestHandoffReleaseClosesSessionsAndFlushesAudit(t *testing.T) {
 	require.NoError(t, err)
 	resp.Body.Close()
 	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode, "a closed gate admits nothing, healthz included")
-	code, _ := h.api("GET", "/gateways", h.admin, nil)
+	code, out := h.api("GET", "/gateways", h.admin, nil)
 	assert.Equal(t, http.StatusServiceUnavailable, code)
+	assert.Equal(t, "the relay is handing over to a new instance; retry", out["message"], "the admin is told why, and to retry")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

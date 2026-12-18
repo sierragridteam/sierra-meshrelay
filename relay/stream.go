@@ -104,7 +104,7 @@ func streamJSON(h prefab.JSONHandler, logErr func(*http.Request, error)) http.Ha
 			if logErr != nil {
 				logErr(req, err)
 			}
-			write(StreamLine{Error: &StreamError{Status: errors.HTTPStatusCode(err), Message: err.Error()}})
+			write(StreamLine{Error: &StreamError{Status: errors.HTTPStatusCode(err), Message: errors.ClientStatus(err).Message()}})
 			return
 		}
 		write(StreamLine{Result: res})

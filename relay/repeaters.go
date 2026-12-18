@@ -644,7 +644,7 @@ func nodeUseErr(err error) error {
 	case stderrors.Is(err, ErrLeaseEnded):
 		return conflict("the node was taken over or paused during the check; try again")
 	case stderrors.Is(err, meshops.ErrNoReply):
-		return errors.NewC("the node didn't answer", codes.Unavailable).WithHTTPStatusCode(http.StatusBadGateway)
+		return unavailable("the node didn't answer", codes.Unavailable, http.StatusBadGateway)
 	}
 	return errors.Wrap(err, 0)
 }
@@ -655,8 +655,8 @@ func repeaterErr(err error) error {
 	case stderrors.Is(err, meshops.ErrLoginFailed):
 		return errors.NewC("the repeater refused that password", codes.PermissionDenied)
 	case stderrors.Is(err, meshops.ErrNoMeshReply):
-		return errors.NewC("the repeater didn't answer over the mesh; check it's on and in range, then try again",
-			codes.DeadlineExceeded).WithHTTPStatusCode(http.StatusGatewayTimeout)
+		return unavailable("the repeater didn't answer over the mesh; check it's on and in range, then try again",
+			codes.DeadlineExceeded, http.StatusGatewayTimeout)
 	}
 	var re *meshops.RefusedError
 	if stderrors.As(err, &re) && re.Code == meshops.ErrCodeTableFull {
@@ -684,7 +684,7 @@ func (r *Relay) addRepeater(ctx context.Context, body addRepeaterBody, gateway, 
 		return nil, errors.NewC("that's longer than a MeshCore password can be (15 characters)", codes.InvalidArgument)
 	}
 	if _, err := r.aead(); err != nil {
-		return nil, errors.NewC(err.Error(), codes.Unavailable).WithHTTPStatusCode(http.StatusServiceUnavailable)
+		return nil, unavailable(err.Error(), codes.Unavailable, http.StatusServiceUnavailable)
 	}
 	if existing, err := r.store.Repeater(pk); err == nil && byGateway != "" && existing.AddedByGateway != byGateway {
 		return nil, conflict("this repeater is already shared with SIERRA by someone else")

@@ -108,8 +108,7 @@ func (r *Relay) gatedJSON(h prefab.JSONHandler) prefab.JSONHandler {
 	return func(req *http.Request) (any, error) {
 		ctx, done, ok := r.gate.Enter(req.Context())
 		if !ok {
-			return nil, errors.NewC("the relay is handing over to a new instance; retry", codes.Unavailable).
-				WithHTTPStatusCode(http.StatusServiceUnavailable)
+			return nil, unavailable("the relay is handing over to a new instance; retry", codes.Unavailable, http.StatusServiceUnavailable)
 		}
 		defer done()
 		return h(req.WithContext(ctx))
@@ -181,6 +180,14 @@ func storeErr(err error, notFound string) error {
 		return errors.NewC("already exists", codes.AlreadyExists)
 	}
 	return errors.Wrap(err, 0)
+}
+
+// unavailable is a failure that isn't the caller's fault but that the caller
+// should still be told about in our words: prefab sends clients a generic
+// message for server-fault codes (Unavailable, DeadlineExceeded, Internal)
+// unless the message is marked as written for them.
+func unavailable(msg string, code codes.Code, httpStatus int) error {
+	return errors.NewC(msg, code).WithHTTPStatusCode(httpStatus).WithUserPresentableMessage("%s", msg)
 }
 
 // conflict is a request that is valid but does not apply to the current state.
@@ -449,8 +456,11 @@ func (r *Relay) apiRotateToken(req *http.Request, who *ClientRecord) (any, error
 	// changed yet and the admin can retry.
 	revoked, err := r.revokeHostTokens(rec.Name, "bridge token rotated by "+who.Name)
 	if err != nil {
+		// The admin needs to know nothing was rotated; the cause stays in
+		// the log.
 		return nil, errors.Wrap(fmt.Errorf("revoking the gateway's access tokens (%d revoked; token not rotated): %w",
-			revoked, err), 0)
+			revoked, err), 0).WithUserPresentableMessage(
+			"couldn't revoke the gateway's access tokens (%d revoked), so the token was not rotated; try again", revoked)
 	}
 	tok, err := MintToken(BridgeTokenPrefix)
 	if err != nil {
